@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import argparse
 import logging
+import sys
 from collections import Counter
 from datetime import date
 from pathlib import Path
 from typing import Any, Dict
 
-from src.config import load_rules
+from src.config import load_rules, validate_rule_effective_date
 from src.dedupe import (
     TableStats,
     clean_and_dedupe_leads,
@@ -19,9 +20,9 @@ from src.dedupe import (
     clean_and_remap_tickets,
 )
 from src.extract import extract_all
-from src.load import export_queues, export_rejects, load_warehouse
+from src.load import publish_run
 from src.routing import route_leads
-from src.scoring import compute_lead_scores
+from src.scoring import compute_lead_score_details
 
 logger = logging.getLogger(__name__)
 
@@ -46,18 +47,19 @@ def run_pipeline(
     db_path: Path | None = None,
     schema_path: Path = PROJECT_ROOT / "sql" / "schema.sql",
 ) -> Dict[str, Any]:
-    """Execute the full Extract -> Clean/Dedupe -> Score/Route -> Load/Export pipeline."""
+    """Execute the full Extract -> Clean/Dedupe -> Score/Route -> Publish pipeline."""
     resolved_db = db_path if db_path is not None else output_dir / "warehouse.db"
-    queues_dir = output_dir / "queues"
-    rejects_path = output_dir / "rejects.csv"
 
     logger.info("Starting CRM Lifecycle ETL (as_of_date=%s)", as_of_date.isoformat())
 
-    # 1. Load rules & extract raw CSVs
+    # 1. Load rules and enforce effective_date immediately before touching data
     rules = load_rules(config_path)
+    validate_rule_effective_date(as_of_date, rules)
+
+    # 2. Extract and validate headers on all five CSVs
     raw = extract_all(raw_dir)
 
-    # 2. Clean, deduplicate leads, remap child foreign keys, and quarantine rejects
+    # 3. Clean, deduplicate leads, remap child foreign keys, and quarantine rejects
     leads, id_map, merge_records, lead_rejects, lead_stats = clean_and_dedupe_leads(raw["leads"], as_of_date)
     valid_lead_ids = {r["lead_id"] for r in leads}
 
@@ -85,8 +87,8 @@ def run_pipeline(
 
     all_rejects = lead_rejects + act_rejects + opp_rejects + ord_rejects + tkt_rejects
 
-    # 3. Score and route every surviving lead
-    scores = compute_lead_scores(activities, as_of_date, rules.scoring)
+    # 4. Score (with breakdowns) and route every surviving lead
+    scores, score_breakdowns = compute_lead_score_details(activities, as_of_date, rules.scoring)
     decisions = route_leads(
         leads=leads,
         activities=activities,
@@ -96,6 +98,7 @@ def run_pipeline(
         scores=scores,
         as_of_date=as_of_date,
         rules=rules,
+        score_breakdowns=score_breakdowns,
     )
 
     if len(decisions) != len(leads) or len({d["lead_id"] for d in decisions}) != len(leads):
@@ -104,7 +107,7 @@ def run_pipeline(
     stage_counts = dict(Counter(d["lifecycle_stage"] for d in decisions))
     team_counts_preview = dict(Counter(d["assigned_team"] for d in decisions))
 
-    counts_summary = {
+    counts_summary: Dict[str, Any] = {
         "as_of_date": as_of_date.isoformat(),
         "rule_version": rules.rule_version,
         "tables": {
@@ -120,8 +123,9 @@ def run_pipeline(
         "teams": team_counts_preview,
     }
 
-    # 4. Load warehouse (validates immutable snapshot before committing)
-    snapshot_status = load_warehouse(
+    # 5. Publish warehouse and CSV exports consistently under writer guard
+    pub_result = publish_run(
+        output_dir=output_dir,
         db_path=resolved_db,
         schema_path=schema_path,
         as_of_date=as_of_date.isoformat(),
@@ -137,22 +141,15 @@ def run_pipeline(
         counts_summary=counts_summary,
     )
 
-    # 5. Export deterministic team queues and rejects CSV
-    queue_counts = export_queues(queues_dir, leads, decisions)
-    reject_count = export_rejects(rejects_path, all_rejects)
-
-    if sum(queue_counts.values()) != len(leads):
-        raise RuntimeError("Queue export invariant failed: sum of queue rows != surviving leads.")
-
-    counts_summary["snapshot_status"] = snapshot_status
-    counts_summary["exported_rejects"] = reject_count
-    counts_summary["queue_counts"] = queue_counts
+    counts_summary.update(pub_result)
 
     logger.info(
-        "Completed CRM Lifecycle ETL: routed=%d, total_rejects=%d, snapshot=%s",
+        "Completed CRM Lifecycle ETL: run_id=%s routed=%d total_rejects=%d snapshot=%s live_updated=%s",
+        pub_result["run_id"],
         len(decisions),
-        reject_count,
-        snapshot_status,
+        len(all_rejects),
+        pub_result["snapshot_status"],
+        pub_result["live_updated"],
     )
     return counts_summary
 
@@ -178,14 +175,18 @@ def main() -> None:
         datefmt="%Y-%m-%d %H:%M:%S",
     )
     args = build_parser().parse_args()
-    as_of_dt = date.fromisoformat(args.as_of_date)
-    run_pipeline(
-        as_of_date=as_of_dt,
-        raw_dir=args.raw_dir,
-        config_path=args.config,
-        output_dir=args.output_dir,
-        db_path=args.db_path,
-    )
+    try:
+        as_of_dt = date.fromisoformat(args.as_of_date)
+        run_pipeline(
+            as_of_date=as_of_dt,
+            raw_dir=args.raw_dir,
+            config_path=args.config,
+            output_dir=args.output_dir,
+            db_path=args.db_path,
+        )
+    except Exception as exc:
+        logger.error("Pipeline failed: %s: %s", type(exc).__name__, exc)
+        sys.exit(1)
 
 
 if __name__ == "__main__":
