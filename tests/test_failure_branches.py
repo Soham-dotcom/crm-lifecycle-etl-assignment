@@ -4,7 +4,6 @@ import json
 import subprocess
 import sys
 from datetime import date
-from pathlib import Path
 
 import pytest
 import yaml
@@ -34,7 +33,9 @@ from src.load import MANIFEST_FILENAME, PublicationError, recover_unfinished_pub
 from src.pipeline import PROJECT_ROOT, run_pipeline
 
 AS_OF = date(2026, 11, 16)
-BASE_RULES_RAW = yaml.safe_load((PROJECT_ROOT / "config" / "rules.yaml").read_text(encoding="utf-8"))
+BASE_RULES_RAW = yaml.safe_load(
+    (PROJECT_ROOT / "config" / "rules.yaml").read_text(encoding="utf-8")
+)
 
 
 def test_clean_none_and_blank_branches():
@@ -57,10 +58,23 @@ def test_clean_none_and_blank_branches():
         (lambda d: "not_a_dict", "YAML mapping"),
         (lambda d: {**d, "rule_version": "  "}, "rule_version is required"),
         (lambda d: {**d, "scoring": {**d["scoring"], "weights": {"call": -1}}}, "non-negative"),
-        (lambda d: {**d, "scoring": {**d["scoring"], "stale_weight_multiplier": 1.5}}, "recency parameters"),
-        (lambda d: {**d, "thresholds": {**d["thresholds"], "sql_score": 20, "mql_score": 25}}, "mql_score < sql_score"),
         (
-            lambda d: {**d, "thresholds": {**d["thresholds"], "renewal_critical_days": 90, "renewal_window_days": 60}},
+            lambda d: {**d, "scoring": {**d["scoring"], "stale_weight_multiplier": 1.5}},
+            "recency parameters",
+        ),
+        (
+            lambda d: {**d, "thresholds": {**d["thresholds"], "sql_score": 20, "mql_score": 25}},
+            "mql_score < sql_score",
+        ),
+        (
+            lambda d: {
+                **d,
+                "thresholds": {
+                    **d["thresholds"],
+                    "renewal_critical_days": 90,
+                    "renewal_window_days": 60,
+                },
+            },
             "renewal_critical_days",
         ),
         (lambda d: {**d, "action_due_offsets_days": "bad"}, "action_due_offsets_days"),
@@ -69,7 +83,10 @@ def test_clean_none_and_blank_branches():
             "Missing action_due_offsets_days",
         ),
         (
-            lambda d: {**d, "action_due_offsets_days": {**d["action_due_offsets_days"], "High": True}},
+            lambda d: {
+                **d,
+                "action_due_offsets_days": {**d["action_due_offsets_days"], "High": True},
+            },
             "non-negative integer",
         ),
         (
@@ -102,7 +119,12 @@ def test_dedupe_all_quarantine_and_backfill_branches():
             "created_date": "2026-01-01",
             "lead_status": "New",
         },
-        {"lead_id": "L1", "email": "dup_id@acme.com", "created_date": "2026-01-02", "lead_status": "New"},
+        {
+            "lead_id": "L1",
+            "email": "dup_id@acme.com",
+            "created_date": "2026-01-02",
+            "lead_status": "New",
+        },
         {
             "lead_id": "L2",
             "first_name": "A",
@@ -113,9 +135,24 @@ def test_dedupe_all_quarantine_and_backfill_branches():
             "created_date": "2026-02-01",
             "lead_status": "New",
         },
-        {"lead_id": "L3", "email": "bad_dt@acme.com", "created_date": "invalid", "lead_status": "New"},
-        {"lead_id": "L4", "email": "fut_dt@acme.com", "created_date": "2026-12-01", "lead_status": "New"},
-        {"lead_id": "L5", "email": "bad_st@acme.com", "created_date": "2026-01-01", "lead_status": "UnknownStatus"},
+        {
+            "lead_id": "L3",
+            "email": "bad_dt@acme.com",
+            "created_date": "invalid",
+            "lead_status": "New",
+        },
+        {
+            "lead_id": "L4",
+            "email": "fut_dt@acme.com",
+            "created_date": "2026-12-01",
+            "lead_status": "New",
+        },
+        {
+            "lead_id": "L5",
+            "email": "bad_st@acme.com",
+            "created_date": "2026-01-01",
+            "lead_status": "UnknownStatus",
+        },
     ]
     leads, id_map, _, lead_rejs, _ = clean_and_dedupe_leads(raw_leads, AS_OF)
     assert len(leads) == 1
@@ -133,9 +170,24 @@ def test_dedupe_all_quarantine_and_backfill_branches():
     # Activities quarantine branches
     _, act_rejs, _ = clean_and_remap_activities(
         [
-            {"activity_id": "", "lead_id": "L1", "activity_type": "call", "activity_date": "2026-10-01"},
-            {"activity_id": "A1", "lead_id": "L1", "activity_type": "invalid_type", "activity_date": "2026-10-01"},
-            {"activity_id": "A2", "lead_id": "L1", "activity_type": "call", "activity_date": "bad_date"},
+            {
+                "activity_id": "",
+                "lead_id": "L1",
+                "activity_type": "call",
+                "activity_date": "2026-10-01",
+            },
+            {
+                "activity_id": "A1",
+                "lead_id": "L1",
+                "activity_type": "invalid_type",
+                "activity_date": "2026-10-01",
+            },
+            {
+                "activity_id": "A2",
+                "lead_id": "L1",
+                "activity_type": "call",
+                "activity_date": "bad_date",
+            },
         ],
         valid_ids,
         id_map,
@@ -150,13 +202,55 @@ def test_dedupe_all_quarantine_and_backfill_branches():
     # Opportunities quarantine branches
     _, opp_rejs, _ = clean_and_remap_opportunities(
         [
-            {"opp_id": "", "lead_id": "L1", "stage": "Proposal", "amount": "100", "close_date": "2026-12-01"},
-            {"opp_id": "P1", "lead_id": "L1", "stage": "Proposal", "amount": "100", "close_date": "2026-12-01"},
-            {"opp_id": "P1", "lead_id": "L1", "stage": "Proposal", "amount": "100", "close_date": "2026-12-01"},
-            {"opp_id": "P2", "lead_id": "L1", "stage": "BadStage", "amount": "100", "close_date": "2026-12-01"},
-            {"opp_id": "P3", "lead_id": "L1", "stage": "Proposal", "amount": "-5", "close_date": "2026-12-01"},
-            {"opp_id": "P4", "lead_id": "L1", "stage": "Proposal", "amount": "100", "close_date": "bad"},
-            {"opp_id": "P5", "lead_id": "L999", "stage": "Proposal", "amount": "100", "close_date": "2026-12-01"},
+            {
+                "opp_id": "",
+                "lead_id": "L1",
+                "stage": "Proposal",
+                "amount": "100",
+                "close_date": "2026-12-01",
+            },
+            {
+                "opp_id": "P1",
+                "lead_id": "L1",
+                "stage": "Proposal",
+                "amount": "100",
+                "close_date": "2026-12-01",
+            },
+            {
+                "opp_id": "P1",
+                "lead_id": "L1",
+                "stage": "Proposal",
+                "amount": "100",
+                "close_date": "2026-12-01",
+            },
+            {
+                "opp_id": "P2",
+                "lead_id": "L1",
+                "stage": "BadStage",
+                "amount": "100",
+                "close_date": "2026-12-01",
+            },
+            {
+                "opp_id": "P3",
+                "lead_id": "L1",
+                "stage": "Proposal",
+                "amount": "-5",
+                "close_date": "2026-12-01",
+            },
+            {
+                "opp_id": "P4",
+                "lead_id": "L1",
+                "stage": "Proposal",
+                "amount": "100",
+                "close_date": "bad",
+            },
+            {
+                "opp_id": "P5",
+                "lead_id": "L999",
+                "stage": "Proposal",
+                "amount": "100",
+                "close_date": "2026-12-01",
+            },
         ],
         valid_ids,
         id_map,
@@ -173,14 +267,62 @@ def test_dedupe_all_quarantine_and_backfill_branches():
     # Orders quarantine branches
     _, ord_rejs, _ = clean_and_remap_orders(
         [
-            {"order_id": "", "lead_id": "L1", "order_date": "2026-10-01", "amount": "100", "contract_end_date": "2027-10-01"},
-            {"order_id": "O1", "lead_id": "L1", "order_date": "2026-10-01", "amount": "100", "contract_end_date": "2027-10-01"},
-            {"order_id": "O1", "lead_id": "L1", "order_date": "2026-10-01", "amount": "100", "contract_end_date": "2027-10-01"},
-            {"order_id": "O2", "lead_id": "L1", "order_date": "bad", "amount": "100", "contract_end_date": "2027-10-01"},
-            {"order_id": "O3", "lead_id": "L1", "order_date": "2026-12-01", "amount": "100", "contract_end_date": "2027-10-01"},
-            {"order_id": "O4", "lead_id": "L1", "order_date": "2026-10-01", "amount": "100", "contract_end_date": "bad"},
-            {"order_id": "O5", "lead_id": "L1", "order_date": "2026-10-01", "amount": "100", "contract_end_date": "2026-09-01"},
-            {"order_id": "O6", "lead_id": "L1", "order_date": "2026-10-01", "amount": "0", "contract_end_date": "2027-10-01"},
+            {
+                "order_id": "",
+                "lead_id": "L1",
+                "order_date": "2026-10-01",
+                "amount": "100",
+                "contract_end_date": "2027-10-01",
+            },
+            {
+                "order_id": "O1",
+                "lead_id": "L1",
+                "order_date": "2026-10-01",
+                "amount": "100",
+                "contract_end_date": "2027-10-01",
+            },
+            {
+                "order_id": "O1",
+                "lead_id": "L1",
+                "order_date": "2026-10-01",
+                "amount": "100",
+                "contract_end_date": "2027-10-01",
+            },
+            {
+                "order_id": "O2",
+                "lead_id": "L1",
+                "order_date": "bad",
+                "amount": "100",
+                "contract_end_date": "2027-10-01",
+            },
+            {
+                "order_id": "O3",
+                "lead_id": "L1",
+                "order_date": "2026-12-01",
+                "amount": "100",
+                "contract_end_date": "2027-10-01",
+            },
+            {
+                "order_id": "O4",
+                "lead_id": "L1",
+                "order_date": "2026-10-01",
+                "amount": "100",
+                "contract_end_date": "bad",
+            },
+            {
+                "order_id": "O5",
+                "lead_id": "L1",
+                "order_date": "2026-10-01",
+                "amount": "100",
+                "contract_end_date": "2026-09-01",
+            },
+            {
+                "order_id": "O6",
+                "lead_id": "L1",
+                "order_date": "2026-10-01",
+                "amount": "0",
+                "contract_end_date": "2027-10-01",
+            },
         ],
         valid_ids,
         id_map,
@@ -199,13 +341,55 @@ def test_dedupe_all_quarantine_and_backfill_branches():
     # Tickets quarantine branches
     _, tkt_rejs, _ = clean_and_remap_tickets(
         [
-            {"ticket_id": "", "lead_id": "L1", "opened_date": "2026-10-01", "status": "Open", "severity": "High"},
-            {"ticket_id": "T1", "lead_id": "L1", "opened_date": "2026-10-01", "status": "Open", "severity": "High"},
-            {"ticket_id": "T1", "lead_id": "L1", "opened_date": "2026-10-01", "status": "Open", "severity": "High"},
-            {"ticket_id": "T2", "lead_id": "L1", "opened_date": "bad", "status": "Open", "severity": "High"},
-            {"ticket_id": "T3", "lead_id": "L1", "opened_date": "2026-12-01", "status": "Open", "severity": "High"},
-            {"ticket_id": "T4", "lead_id": "L1", "opened_date": "2026-10-01", "status": "Bad", "severity": "High"},
-            {"ticket_id": "T5", "lead_id": "L1", "opened_date": "2026-10-01", "status": "Open", "severity": "Bad"},
+            {
+                "ticket_id": "",
+                "lead_id": "L1",
+                "opened_date": "2026-10-01",
+                "status": "Open",
+                "severity": "High",
+            },
+            {
+                "ticket_id": "T1",
+                "lead_id": "L1",
+                "opened_date": "2026-10-01",
+                "status": "Open",
+                "severity": "High",
+            },
+            {
+                "ticket_id": "T1",
+                "lead_id": "L1",
+                "opened_date": "2026-10-01",
+                "status": "Open",
+                "severity": "High",
+            },
+            {
+                "ticket_id": "T2",
+                "lead_id": "L1",
+                "opened_date": "bad",
+                "status": "Open",
+                "severity": "High",
+            },
+            {
+                "ticket_id": "T3",
+                "lead_id": "L1",
+                "opened_date": "2026-12-01",
+                "status": "Open",
+                "severity": "High",
+            },
+            {
+                "ticket_id": "T4",
+                "lead_id": "L1",
+                "opened_date": "2026-10-01",
+                "status": "Bad",
+                "severity": "High",
+            },
+            {
+                "ticket_id": "T5",
+                "lead_id": "L1",
+                "opened_date": "2026-10-01",
+                "status": "Open",
+                "severity": "Bad",
+            },
         ],
         valid_ids,
         id_map,

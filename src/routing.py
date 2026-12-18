@@ -64,7 +64,10 @@ def _select_sales_team(
     size_hit = company_size is not None and company_size >= rules.thresholds.enterprise_company_size
     deal_hit = max_open_deal >= rules.thresholds.enterprise_deal_amount
     if size_hit and deal_hit:
-        return TEAM_ENTERPRISE_SALES, f"enterprise tier ({company_size} employees, {_fmt_money(max_open_deal)} deal)"
+        return (
+            TEAM_ENTERPRISE_SALES,
+            f"enterprise tier ({company_size} employees, {_fmt_money(max_open_deal)} deal)",
+        )
     if size_hit:
         return TEAM_ENTERPRISE_SALES, f"enterprise tier ({company_size} employees)"
     if deal_hit:
@@ -123,7 +126,9 @@ def route_leads(
         is_customer = len(lead_orders) > 0
         lifetime_value = round(sum(o["amount"] for o in lead_orders), 2) if is_customer else 0.0
         latest_order_date = max(o["order_date"] for o in lead_orders) if is_customer else None
-        latest_contract_end = max(o["contract_end_date"] for o in lead_orders) if is_customer else None
+        latest_contract_end = (
+            max(o["contract_end_date"] for o in lead_orders) if is_customer else None
+        )
         days_to_expiry = (
             (date.fromisoformat(latest_contract_end) - as_of_date).days
             if latest_contract_end is not None
@@ -153,7 +158,9 @@ def route_leads(
 
         # 3. Opportunities
         open_opps = [op for op in lead_opps if op["stage"] in OPEN_OPP_STAGES]
-        open_opps.sort(key=lambda op: (STAGE_URGENCY.get(op["stage"], 9), -op["amount"], op["opp_id"]))
+        open_opps.sort(
+            key=lambda op: (STAGE_URGENCY.get(op["stage"], 9), -op["amount"], op["opp_id"])
+        )
         closed_lost_opps = [op for op in lead_opps if op["stage"] == "Closed Lost"]
         max_open_deal = max((op["amount"] for op in open_opps), default=0.0)
 
@@ -161,7 +168,9 @@ def route_leads(
         created_age = (as_of_date - date.fromisoformat(lead["created_date"])).days
         has_recent_creation = 0 <= created_age <= t.recent_activity_days
         has_recent_activity = any(
-            0 <= (as_of_date - date.fromisoformat(a["activity_date"])).days <= t.recent_activity_days
+            0
+            <= (as_of_date - date.fromisoformat(a["activity_date"])).days
+            <= t.recent_activity_days
             for a in lead_acts
         )
         is_recent = has_recent_creation or has_recent_activity
@@ -187,7 +196,9 @@ def route_leads(
                 recommended_action = f"Resolve ticket {top_tk['ticket_id']} before the {latest_contract_end} renewal."
             else:
                 reason = f"{desc} requires Service resolution before outreach ({_fmt_money(lifetime_value)} LTV)."
-                recommended_action = f"Resolve ticket {top_tk['ticket_id']} before resuming outreach."
+                recommended_action = (
+                    f"Resolve ticket {top_tk['ticket_id']} before resuming outreach."
+                )
 
         elif is_customer and days_to_expiry is not None and days_to_expiry < 0:
             stage = "Customer – Lapsed"
@@ -207,12 +218,16 @@ def route_leads(
                 f"Contract expires on {latest_contract_end} ({days_to_expiry}d remaining); "
                 f"{_fmt_money(lifetime_value)} LTV in {t.renewal_window_days}-day renewal window."
             )
-            recommended_action = f"Contact the customer about the {latest_contract_end} contract expiry."
+            recommended_action = (
+                f"Contact the customer about the {latest_contract_end} contract expiry."
+            )
 
         elif (
             is_customer
             and latest_order_date is not None
-            and 0 <= (as_of_date - date.fromisoformat(latest_order_date)).days <= t.onboarding_window_days
+            and 0
+            <= (as_of_date - date.fromisoformat(latest_order_date)).days
+            <= t.onboarding_window_days
         ):
             days_since_order = (as_of_date - date.fromisoformat(latest_order_date)).days
             stage = "Customer – Onboarding"
@@ -251,9 +266,7 @@ def route_leads(
                 f"Open opportunity {top_opp['opp_id']} in {top_opp['stage']} "
                 f"({_fmt_money(top_opp['amount'])}, close {top_opp['close_date']}); {tier_note}."
             )
-            recommended_action = (
-                f"Follow up on open deal {top_opp['opp_id']} ({top_opp['stage']}) and confirm the next milestone."
-            )
+            recommended_action = f"Follow up on open deal {top_opp['opp_id']} ({top_opp['stage']}) and confirm the next milestone."
 
         elif is_recent and (lead["lead_status"] == "Qualified" or score >= t.sql_score):
             team, tier_note = _select_sales_team(lead["company_size"], 0.0, rules)

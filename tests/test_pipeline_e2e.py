@@ -21,12 +21,12 @@ from src.dedupe import (
     clean_and_remap_orders,
     clean_and_remap_tickets,
 )
-from src.extract import EmptyLeadsBatchError, RAW_FILES, extract_all
+from src.extract import RAW_FILES, EmptyLeadsBatchError, extract_all
 from src.load import (
-    ConcurrentWriterError,
-    HistoricalReplayError,
     LOCK_FILENAME,
     MANIFEST_FILENAME,
+    ConcurrentWriterError,
+    HistoricalReplayError,
     SnapshotConflictError,
 )
 from src.pipeline import PROJECT_ROOT, run_pipeline
@@ -61,11 +61,36 @@ def test_e2e_reconciliation_idempotency_fixtures_and_due_dates(tmp_path):
 
     summary_1 = run_pipeline(as_of_date=AS_OF, output_dir=out_dir, db_path=db_path)
     assert summary_1["snapshot_status"] == "published"
-    assert summary_1["tables"]["leads"] == {"input": 259, "accepted": 240, "merged": 10, "rejected": 9}
-    assert summary_1["tables"]["activities"] == {"input": 963, "accepted": 942, "merged": 0, "rejected": 21}
-    assert summary_1["tables"]["opportunities"] == {"input": 99, "accepted": 99, "merged": 0, "rejected": 0}
-    assert summary_1["tables"]["orders"] == {"input": 68, "accepted": 66, "merged": 0, "rejected": 2}
-    assert summary_1["tables"]["tickets"] == {"input": 82, "accepted": 81, "merged": 0, "rejected": 1}
+    assert summary_1["tables"]["leads"] == {
+        "input": 259,
+        "accepted": 240,
+        "merged": 10,
+        "rejected": 9,
+    }
+    assert summary_1["tables"]["activities"] == {
+        "input": 963,
+        "accepted": 942,
+        "merged": 0,
+        "rejected": 21,
+    }
+    assert summary_1["tables"]["opportunities"] == {
+        "input": 99,
+        "accepted": 99,
+        "merged": 0,
+        "rejected": 0,
+    }
+    assert summary_1["tables"]["orders"] == {
+        "input": 68,
+        "accepted": 66,
+        "merged": 0,
+        "rejected": 2,
+    }
+    assert summary_1["tables"]["tickets"] == {
+        "input": 82,
+        "accepted": 81,
+        "merged": 0,
+        "rejected": 1,
+    }
     assert summary_1["total_rejects"] == 33
     assert summary_1["routed_leads"] == 240
 
@@ -100,7 +125,9 @@ def test_e2e_reconciliation_idempotency_fixtures_and_due_dates(tmp_path):
 
     conn = sqlite3.connect(db_path)
     try:
-        cnt, ltv = conn.execute("SELECT COUNT(*), SUM(lifetime_value) FROM lead_routing WHERE in_renewal_window = 1").fetchone()
+        cnt, ltv = conn.execute(
+            "SELECT COUNT(*), SUM(lifetime_value) FROM lead_routing WHERE in_renewal_window = 1"
+        ).fetchone()
         assert cnt == 12 and ltv == 423000.0
 
         # Service-held renewal-window LTV share = 3 customers, $125,000 / $423,000 = 29.55%
@@ -115,24 +142,42 @@ def test_e2e_reconciliation_idempotency_fixtures_and_due_dates(tmp_path):
         assert svc_cnt == 3 and svc_ltv == 125000.0 and pct == 29.55
 
         for lid in ("L0008", "L0010", "L0084", "L0090"):
-            assert conn.execute("SELECT lifecycle_stage FROM lead_routing WHERE lead_id = ?", (lid,)).fetchone()[0] == "Subscriber"
+            assert (
+                conn.execute(
+                    "SELECT lifecycle_stage FROM lead_routing WHERE lead_id = ?", (lid,)
+                ).fetchone()[0]
+                == "Subscriber"
+            )
 
         for lid in ("L0123", "L0139", "L0175"):
-            team, in_rw = conn.execute("SELECT assigned_team, in_renewal_window FROM lead_routing WHERE lead_id = ?", (lid,)).fetchone()
+            team, in_rw = conn.execute(
+                "SELECT assigned_team, in_renewal_window FROM lead_routing WHERE lead_id = ?",
+                (lid,),
+            ).fetchone()
             assert team == TEAM_SERVICE and in_rw == 1
     finally:
         conn.close()
 
 
 def test_fix_b_future_effective_date_rejected_on_fresh_and_existing_warehouse(tmp_path):
-    cfg_future = _write_rules(tmp_path, "rules_future.yaml", rule_version="1.1.0", effective_date="2026-11-17", sql_score=70)
+    cfg_future = _write_rules(
+        tmp_path,
+        "rules_future.yaml",
+        rule_version="1.1.0",
+        effective_date="2026-11-17",
+        sql_score=70,
+    )
     out_dir = tmp_path / "output"
     db_path = out_dir / "warehouse.db"
 
     # Fresh warehouse: future rule must fail before creating outputs
     with pytest.raises(RuleEffectiveDateError) as exc_fresh:
         run_pipeline(as_of_date=AS_OF, config_path=cfg_future, output_dir=out_dir, db_path=db_path)
-    assert "1.1.0" in str(exc_fresh.value) and "2026-11-17" in str(exc_fresh.value) and "2026-11-16" in str(exc_fresh.value)
+    assert (
+        "1.1.0" in str(exc_fresh.value)
+        and "2026-11-17" in str(exc_fresh.value)
+        and "2026-11-16" in str(exc_fresh.value)
+    )
     assert not db_path.exists()
 
     # Existing warehouse: future rule must also fail without altering published data
@@ -152,11 +197,28 @@ def test_fix_b_snapshot_conflict_and_in_memory_60_to_70_and_nov17_publish(tmp_pa
     tickets, _, _ = clean_and_remap_tickets(raw["tickets"], valid_ids, id_map, AS_OF)
 
     rules_60 = load_rules(PROJECT_ROOT / "config" / "rules.yaml")
-    rules_70 = replace(rules_60, rule_version="1.1.0", thresholds=replace(rules_60.thresholds, sql_score=70.0))
+    rules_70 = replace(
+        rules_60, rule_version="1.1.0", thresholds=replace(rules_60.thresholds, sql_score=70.0)
+    )
     scores, breakdowns = compute_lead_score_details(acts, AS_OF, rules_60.scoring)
-    dec_60 = {d["lead_id"]: d for d in route_leads(leads, acts, opps, orders, tickets, scores, AS_OF, rules_60, breakdowns)}
-    dec_70 = {d["lead_id"]: d for d in route_leads(leads, acts, opps, orders, tickets, scores, AS_OF, rules_70, breakdowns)}
-    moved = [lid for lid in dec_60 if dec_60[lid]["lifecycle_stage"] == "Sales-qualified lead (SQL)" and dec_70[lid]["lifecycle_stage"] == "Marketing-qualified lead (MQL)"]
+    dec_60 = {
+        d["lead_id"]: d
+        for d in route_leads(
+            leads, acts, opps, orders, tickets, scores, AS_OF, rules_60, breakdowns
+        )
+    }
+    dec_70 = {
+        d["lead_id"]: d
+        for d in route_leads(
+            leads, acts, opps, orders, tickets, scores, AS_OF, rules_70, breakdowns
+        )
+    }
+    moved = [
+        lid
+        for lid in dec_60
+        if dec_60[lid]["lifecycle_stage"] == "Sales-qualified lead (SQL)"
+        and dec_70[lid]["lifecycle_stage"] == "Marketing-qualified lead (MQL)"
+    ]
     assert len(moved) == 14
 
     # 2. SnapshotConflictError tested separately using an eligible rule version (effective_date == 2026-11-16)
@@ -165,20 +227,36 @@ def test_fix_b_snapshot_conflict_and_in_memory_60_to_70_and_nov17_publish(tmp_pa
     run_pipeline(as_of_date=AS_OF, output_dir=out_dir, db_path=db_path)
 
     conn = sqlite3.connect(db_path)
-    nov16_before = conn.execute("SELECT * FROM fact_lead_lifecycle_snapshots WHERE as_of_date='2026-11-16' ORDER BY lead_id").fetchall()
+    nov16_before = conn.execute(
+        "SELECT * FROM fact_lead_lifecycle_snapshots WHERE as_of_date='2026-11-16' ORDER BY lead_id"
+    ).fetchall()
     conn.close()
 
-    cfg_conflict = _write_rules(tmp_path, "rules_conflict.yaml", rule_version="1.0.1", effective_date="2026-11-16", sql_score=70)
+    cfg_conflict = _write_rules(
+        tmp_path,
+        "rules_conflict.yaml",
+        rule_version="1.0.1",
+        effective_date="2026-11-16",
+        sql_score=70,
+    )
     with pytest.raises(SnapshotConflictError):
-        run_pipeline(as_of_date=AS_OF, config_path=cfg_conflict, output_dir=out_dir, db_path=db_path)
+        run_pipeline(
+            as_of_date=AS_OF, config_path=cfg_conflict, output_dir=out_dir, db_path=db_path
+        )
 
     # 3. Publish v1.1.0 on Nov 17 -> every Nov 16 snapshot field stays identical
-    cfg_nov17 = _write_rules(tmp_path, "rules_v11.yaml", rule_version="1.1.0", effective_date="2026-11-17", sql_score=70)
-    res_nov17 = run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=out_dir, db_path=db_path)
+    cfg_nov17 = _write_rules(
+        tmp_path, "rules_v11.yaml", rule_version="1.1.0", effective_date="2026-11-17", sql_score=70
+    )
+    res_nov17 = run_pipeline(
+        as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=out_dir, db_path=db_path
+    )
     assert res_nov17["snapshot_status"] == "published"
 
     conn = sqlite3.connect(db_path)
-    nov16_after = conn.execute("SELECT * FROM fact_lead_lifecycle_snapshots WHERE as_of_date='2026-11-16' ORDER BY lead_id").fetchall()
+    nov16_after = conn.execute(
+        "SELECT * FROM fact_lead_lifecycle_snapshots WHERE as_of_date='2026-11-16' ORDER BY lead_id"
+    ).fetchall()
     conn.close()
     assert nov16_after == nov16_before
 
@@ -186,7 +264,9 @@ def test_fix_b_snapshot_conflict_and_in_memory_60_to_70_and_nov17_publish(tmp_pa
 def test_fix_c_historical_replays_protect_live_queues(tmp_path):
     out_dir = tmp_path / "output"
     db_path = out_dir / "warehouse.db"
-    cfg_nov17 = _write_rules(tmp_path, "rules_v11.yaml", rule_version="1.1.0", effective_date="2026-11-17", sql_score=70)
+    cfg_nov17 = _write_rules(
+        tmp_path, "rules_v11.yaml", rule_version="1.1.0", effective_date="2026-11-17", sql_score=70
+    )
 
     # Run Nov 16 -> Nov 17
     run_pipeline(as_of_date=AS_OF, output_dir=out_dir, db_path=db_path)
@@ -201,26 +281,47 @@ def test_fix_c_historical_replays_protect_live_queues(tmp_path):
 
     conn = sqlite3.connect(db_path)
     try:
-        assert conn.execute("SELECT DISTINCT as_of_date FROM lead_routing").fetchall() == [("2026-11-17",)]
-        assert conn.execute("SELECT COUNT(DISTINCT as_of_date) FROM fact_lead_lifecycle_snapshots").fetchone()[0] == 2
+        assert conn.execute("SELECT DISTINCT as_of_date FROM lead_routing").fetchall() == [
+            ("2026-11-17",)
+        ]
+        assert (
+            conn.execute(
+                "SELECT COUNT(DISTINCT as_of_date) FROM fact_lead_lifecycle_snapshots"
+            ).fetchone()[0]
+            == 2
+        )
     finally:
         conn.close()
 
     # Same-day retry on latest date (Nov 17) regenerates a missing queue file
     renewals_csv = out_dir / "queues" / "renewals.csv"
     renewals_csv.unlink()
-    res_retry = run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=out_dir, db_path=db_path)
+    res_retry = run_pipeline(
+        as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=out_dir, db_path=db_path
+    )
     assert res_retry["snapshot_status"] == "replayed_noop"
     assert renewals_csv.exists()
     assert _read_all_csv_bytes(out_dir) == nov17_csvs
 
     # Older unpublished date (Nov 15) rejected in live destination, allowed in fresh destination
-    cfg_nov15 = _write_rules(tmp_path, "rules_nov15.yaml", rule_version="1.0.0", effective_date="2026-11-01")
+    cfg_nov15 = _write_rules(
+        tmp_path, "rules_nov15.yaml", rule_version="1.0.0", effective_date="2026-11-01"
+    )
     with pytest.raises(HistoricalReplayError):
-        run_pipeline(as_of_date=date(2026, 11, 15), config_path=cfg_nov15, output_dir=out_dir, db_path=db_path)
+        run_pipeline(
+            as_of_date=date(2026, 11, 15),
+            config_path=cfg_nov15,
+            output_dir=out_dir,
+            db_path=db_path,
+        )
 
     fresh_out = tmp_path / "historical_nov15"
-    res_fresh = run_pipeline(as_of_date=date(2026, 11, 15), config_path=cfg_nov15, output_dir=fresh_out, db_path=fresh_out / "warehouse.db")
+    res_fresh = run_pipeline(
+        as_of_date=date(2026, 11, 15),
+        config_path=cfg_nov15,
+        output_dir=fresh_out,
+        db_path=fresh_out / "warehouse.db",
+    )
     assert res_fresh["snapshot_status"] == "published"
 
 
@@ -254,7 +355,9 @@ def test_fix_d_failure_injection_rollback_lock_and_restart_recovery(tmp_path, mo
     nov16_csvs = _read_all_csv_bytes(out_dir)
 
     # 3. Failure on last CSV replacement (11th) during Nov 17 run rolls back all 10 earlier CSVs & DB
-    cfg_nov17 = _write_rules(tmp_path, "rules_v11.yaml", rule_version="1.1.0", effective_date="2026-11-17", sql_score=70)
+    cfg_nov17 = _write_rules(
+        tmp_path, "rules_v11.yaml", rule_version="1.1.0", effective_date="2026-11-17", sql_score=70
+    )
     calls["n"] = 0
 
     def fail_on_last(src, dst):
@@ -265,11 +368,15 @@ def test_fix_d_failure_injection_rollback_lock_and_restart_recovery(tmp_path, mo
 
     monkeypatch.setattr(load_mod, "_replace_file", fail_on_last)
     with pytest.raises(OSError, match="last CSV replace"):
-        run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=out_dir, db_path=db_path)
+        run_pipeline(
+            as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=out_dir, db_path=db_path
+        )
 
     assert _read_all_csv_bytes(out_dir) == nov16_csvs
     conn = sqlite3.connect(db_path)
-    assert conn.execute("SELECT DISTINCT as_of_date FROM lead_routing").fetchall() == [("2026-11-16",)]
+    assert conn.execute("SELECT DISTINCT as_of_date FROM lead_routing").fetchall() == [
+        ("2026-11-16",)
+    ]
     conn.close()
 
     # 4. Failure on DB commit restores all 11 CSVs and rolls back DB
@@ -280,7 +387,9 @@ def test_fix_d_failure_injection_rollback_lock_and_restart_recovery(tmp_path, mo
 
     monkeypatch.setattr(load_mod, "_commit_connection", fail_commit)
     with pytest.raises(sqlite3.OperationalError, match="commit failure"):
-        run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=out_dir, db_path=db_path)
+        run_pipeline(
+            as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=out_dir, db_path=db_path
+        )
 
     assert _read_all_csv_bytes(out_dir) == nov16_csvs
     monkeypatch.setattr(load_mod, "_commit_connection", lambda c: c.commit())
@@ -303,19 +412,28 @@ def test_fix_d_failure_injection_rollback_lock_and_restart_recovery(tmp_path, mo
         "db_path": str(db_path.resolve()),
         "staging_dir": str(out_dir / ".staging_crashed"),
         "backup_dir": str(backup_dir),
-        "targets": [{"live_path": str(svc_live), "backup_rel": "queues/service.csv", "was_absent": False}],
+        "targets": [
+            {"live_path": str(svc_live), "backup_rel": "queues/service.csv", "was_absent": False}
+        ],
     }
     (out_dir / MANIFEST_FILENAME).write_text(json.dumps(manifest), encoding="utf-8")
 
     # Recovery runs automatically on restart even with leftover .etl.lock, then Nov 17 publishes cleanly
-    res_recovered = run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=out_dir, db_path=db_path)
+    res_recovered = run_pipeline(
+        as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=out_dir, db_path=db_path
+    )
     assert res_recovered["recovery_state"] == "rolled_back_uncommitted"
     assert res_recovered["snapshot_status"] == "published"
     assert not (out_dir / MANIFEST_FILENAME).exists()
 
     # Verify recovered Nov 17 outputs match a clean Nov 17 run
     clean_out = tmp_path / "clean_nov17"
-    run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=clean_out, db_path=clean_out / "warehouse.db")
+    run_pipeline(
+        as_of_date=NEXT_DAY,
+        config_path=cfg_nov17,
+        output_dir=clean_out,
+        db_path=clean_out / "warehouse.db",
+    )
     assert _read_all_csv_bytes(out_dir) == _read_all_csv_bytes(clean_out)
 
 
@@ -325,7 +443,9 @@ def test_abrupt_process_kill_recovers_and_live_lock_blocks_competing_writer(tmp_
 
     out_dir = tmp_path / "output"
     db_path = out_dir / "warehouse.db"
-    cfg_nov17 = _write_rules(tmp_path, "rules_v11.yaml", rule_version="1.1.0", effective_date="2026-11-17", sql_score=70)
+    cfg_nov17 = _write_rules(
+        tmp_path, "rules_v11.yaml", rule_version="1.1.0", effective_date="2026-11-17", sql_score=70
+    )
 
     # Publish Nov 16 baseline
     run_pipeline(as_of_date=AS_OF, output_dir=out_dir, db_path=db_path)
@@ -363,7 +483,9 @@ def test_abrupt_process_kill_recovers_and_live_lock_blocks_competing_writer(tmp_
     )
     try:
         line = proc.stdout.readline().strip()
-        assert line == "REPLACED_ONE", f"Unexpected child output: {line!r} stderr={proc.stderr.read()!r}"
+        assert line == "REPLACED_ONE", (
+            f"Unexpected child output: {line!r} stderr={proc.stderr.read()!r}"
+        )
         proc.kill()
         proc.wait(timeout=10)
     finally:
@@ -375,16 +497,26 @@ def test_abrupt_process_kill_recovers_and_live_lock_blocks_competing_writer(tmp_
     assert (out_dir / LOCK_FILENAME).exists()
     assert (out_dir / MANIFEST_FILENAME).exists()
     conn = sqlite3.connect(db_path)
-    assert conn.execute("SELECT COUNT(*) FROM etl_runs WHERE as_of_date='2026-11-17'").fetchone()[0] == 0
+    assert (
+        conn.execute("SELECT COUNT(*) FROM etl_runs WHERE as_of_date='2026-11-17'").fetchone()[0]
+        == 0
+    )
     conn.close()
 
     # Retry WITHOUT manually removing .etl.lock -> recovers and publishes cleanly
-    res_retry = run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=out_dir, db_path=db_path)
+    res_retry = run_pipeline(
+        as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=out_dir, db_path=db_path
+    )
     assert res_retry["recovery_state"] == "rolled_back_uncommitted"
     assert res_retry["snapshot_status"] == "published"
 
     clean_out = tmp_path / "clean_nov17"
-    run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=clean_out, db_path=clean_out / "warehouse.db")
+    run_pipeline(
+        as_of_date=NEXT_DAY,
+        config_path=cfg_nov17,
+        output_dir=clean_out,
+        db_path=clean_out / "warehouse.db",
+    )
     assert _read_all_csv_bytes(out_dir) == _read_all_csv_bytes(clean_out)
 
     # Nov 16 snapshots survive and next Nov 17 rerun is repeatable
@@ -394,7 +526,9 @@ def test_abrupt_process_kill_recovers_and_live_lock_blocks_competing_writer(tmp_
     ).fetchall()
     conn.close()
     assert nov16_snaps_after == nov16_snaps_before
-    res_repeat = run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=out_dir, db_path=db_path)
+    res_repeat = run_pipeline(
+        as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=out_dir, db_path=db_path
+    )
     assert res_repeat["snapshot_status"] == "replayed_noop"
 
     # 2. Genuine live lock held by another process blocks competing writer without modifying outputs
@@ -417,7 +551,9 @@ def test_abrupt_process_kill_recovers_and_live_lock_blocks_competing_writer(tmp_
     try:
         assert holder.stdout.readline().strip() == "LOCK_HELD"
         with pytest.raises(ConcurrentWriterError):
-            run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=out_dir, db_path=db_path)
+            run_pipeline(
+                as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=out_dir, db_path=db_path
+            )
         assert _read_all_csv_bytes(out_dir) == nov17_csvs
     finally:
         holder.kill()
@@ -427,7 +563,9 @@ def test_abrupt_process_kill_recovers_and_live_lock_blocks_competing_writer(tmp_
 def test_post_commit_cleanup_failure_keeps_committed_outputs_and_resumes(tmp_path, monkeypatch):
     out_dir = tmp_path / "output"
     db_path = out_dir / "warehouse.db"
-    cfg_nov17 = _write_rules(tmp_path, "rules_v11.yaml", rule_version="1.1.0", effective_date="2026-11-17", sql_score=70)
+    cfg_nov17 = _write_rules(
+        tmp_path, "rules_v11.yaml", rule_version="1.1.0", effective_date="2026-11-17", sql_score=70
+    )
 
     # Publish Nov 16 baseline
     run_pipeline(as_of_date=AS_OF, output_dir=out_dir, db_path=db_path)
@@ -443,7 +581,9 @@ def test_post_commit_cleanup_failure_keeps_committed_outputs_and_resumes(tmp_pat
         real_remove(path)
 
     monkeypatch.setattr(load_mod, "_remove_path", fail_second_cleanup)
-    res_nov17 = run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=out_dir, db_path=db_path)
+    res_nov17 = run_pipeline(
+        as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=out_dir, db_path=db_path
+    )
 
     # Committed Nov 17 run MUST succeed with warning and MUST NOT roll back CSVs to Nov 16
     assert res_nov17["snapshot_status"] == "published"
@@ -452,11 +592,18 @@ def test_post_commit_cleanup_failure_keeps_committed_outputs_and_resumes(tmp_pat
 
     clean_out = tmp_path / "clean_nov17"
     monkeypatch.setattr(load_mod, "_remove_path", real_remove)
-    run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=clean_out, db_path=clean_out / "warehouse.db")
+    run_pipeline(
+        as_of_date=NEXT_DAY,
+        config_path=cfg_nov17,
+        output_dir=clean_out,
+        db_path=clean_out / "warehouse.db",
+    )
     assert _read_all_csv_bytes(out_dir) == _read_all_csv_bytes(clean_out)
 
     # Next invocation resumes cleanup for the committed manifest without touching outputs
-    res_resume = run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=out_dir, db_path=db_path)
+    res_resume = run_pipeline(
+        as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=out_dir, db_path=db_path
+    )
     assert res_resume["recovery_state"] == "cleaned_committed"
     assert res_resume["snapshot_status"] == "replayed_noop"
     assert not (out_dir / MANIFEST_FILENAME).exists()
@@ -477,7 +624,9 @@ def test_post_commit_cleanup_failure_keeps_committed_outputs_and_resumes(tmp_pat
         encoding="utf-8",
     )
     with pytest.raises(load_mod.PublicationError, match="Ambiguous recovery manifest"):
-        run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=out_dir, db_path=db_path)
+        run_pipeline(
+            as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=out_dir, db_path=db_path
+        )
     assert (out_dir / MANIFEST_FILENAME).exists()
 
     # Unverifiable commit state blocks writes and preserves manifest
@@ -497,7 +646,9 @@ def test_post_commit_cleanup_failure_keeps_committed_outputs_and_resumes(tmp_pat
     )
     monkeypatch.setattr(load_mod, "_verify_run_commit_state", lambda _db, _rid: "unverifiable")
     with pytest.raises(load_mod.PublicationError, match="unverifiable_run"):
-        run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=out_dir, db_path=db_path)
+        run_pipeline(
+            as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=out_dir, db_path=db_path
+        )
     assert (out_dir / MANIFEST_FILENAME).exists()
 
 
@@ -523,7 +674,9 @@ def test_all_invalid_leads_batch_rejected_without_emptying_queues(tmp_path, capl
     for fname in RAW_FILES.values():
         shutil.copy2(PROJECT_ROOT / "data" / "raw" / fname, bad_raw / fname)
 
-    with (PROJECT_ROOT / "data" / "raw" / "leads.csv").open("r", encoding="utf-8-sig", newline="") as fh:
+    with (PROJECT_ROOT / "data" / "raw" / "leads.csv").open(
+        "r", encoding="utf-8-sig", newline=""
+    ) as fh:
         reader = csv.DictReader(fh)
         fieldnames = list(reader.fieldnames)
         blanked_rows = [{**row, "email": ""} for row in reader]
@@ -541,8 +694,12 @@ def test_all_invalid_leads_batch_rejected_without_emptying_queues(tmp_path, capl
     csvs_before = _read_all_csv_bytes(out_dir)
     conn = sqlite3.connect(db_path)
     routing_before = conn.execute("SELECT * FROM lead_routing ORDER BY lead_id").fetchall()
-    snaps_before = conn.execute("SELECT * FROM fact_lead_lifecycle_snapshots ORDER BY as_of_date, lead_id").fetchall()
-    runs_before = conn.execute("SELECT run_id, as_of_date, status FROM etl_runs ORDER BY run_id").fetchall()
+    snaps_before = conn.execute(
+        "SELECT * FROM fact_lead_lifecycle_snapshots ORDER BY as_of_date, lead_id"
+    ).fetchall()
+    runs_before = conn.execute(
+        "SELECT run_id, as_of_date, status FROM etl_runs ORDER BY run_id"
+    ).fetchall()
     conn.close()
 
     caplog.clear()
@@ -567,8 +724,16 @@ def test_all_invalid_leads_batch_rejected_without_emptying_queues(tmp_path, capl
     assert _read_all_csv_bytes(out_dir) == csvs_before
     conn = sqlite3.connect(db_path)
     assert conn.execute("SELECT * FROM lead_routing ORDER BY lead_id").fetchall() == routing_before
-    assert conn.execute("SELECT * FROM fact_lead_lifecycle_snapshots ORDER BY as_of_date, lead_id").fetchall() == snaps_before
-    assert conn.execute("SELECT run_id, as_of_date, status FROM etl_runs ORDER BY run_id").fetchall() == runs_before
+    assert (
+        conn.execute(
+            "SELECT * FROM fact_lead_lifecycle_snapshots ORDER BY as_of_date, lead_id"
+        ).fetchall()
+        == snaps_before
+    )
+    assert (
+        conn.execute("SELECT run_id, as_of_date, status FROM etl_runs ORDER BY run_id").fetchall()
+        == runs_before
+    )
     conn.close()
 
     # 2. Fresh destination: no live warehouse, queues, or rejects.csv published
@@ -591,7 +756,9 @@ def test_all_invalid_leads_batch_rejected_without_emptying_queues(tmp_path, capl
         writer.writerows(one_good_rows)
 
     one_out = tmp_path / "one_out"
-    res_one = run_pipeline(as_of_date=AS_OF, raw_dir=one_good_raw, output_dir=one_out, db_path=one_out / "warehouse.db")
+    res_one = run_pipeline(
+        as_of_date=AS_OF, raw_dir=one_good_raw, output_dir=one_out, db_path=one_out / "warehouse.db"
+    )
     assert res_one["routed_leads"] == 1
 
     # 4. Corrected retry on original destination succeeds cleanly
@@ -605,7 +772,9 @@ def test_missing_or_empty_warehouse_during_recovery_preserves_evidence(tmp_path,
 
     out_dir = tmp_path / "output"
     custom_db = tmp_path / "custom_db_dir" / "warehouse_custom.db"
-    cfg_nov17 = _write_rules(tmp_path, "rules_v11.yaml", rule_version="1.1.0", effective_date="2026-11-17", sql_score=70)
+    cfg_nov17 = _write_rules(
+        tmp_path, "rules_v11.yaml", rule_version="1.1.0", effective_date="2026-11-17", sql_score=70
+    )
 
     # 1. Publish Nov 16, then publish Nov 17 with a cleanup interruption on first cleanup step
     run_pipeline(as_of_date=AS_OF, output_dir=out_dir, db_path=custom_db)
@@ -616,7 +785,9 @@ def test_missing_or_empty_warehouse_during_recovery_preserves_evidence(tmp_path,
         raise OSError("Simulated cleanup interruption leaving staging, backup, and manifest")
 
     monkeypatch.setattr(load_mod, "_remove_path", fail_cleanup)
-    res_nov17 = run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=out_dir, db_path=custom_db)
+    res_nov17 = run_pipeline(
+        as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=out_dir, db_path=custom_db
+    )
     monkeypatch.setattr(load_mod, "_remove_path", real_remove)
 
     committed_run_id = res_nov17["run_id"]
@@ -635,7 +806,9 @@ def test_missing_or_empty_warehouse_during_recovery_preserves_evidence(tmp_path,
     assert not custom_db.exists()
 
     with pytest.raises(load_mod.PublicationError) as exc_missing:
-        run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=out_dir, db_path=custom_db)
+        run_pipeline(
+            as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=out_dir, db_path=custom_db
+        )
 
     err_text = str(exc_missing.value)
     assert committed_run_id in err_text
@@ -647,7 +820,9 @@ def test_missing_or_empty_warehouse_during_recovery_preserves_evidence(tmp_path,
     # 3. Empty/uninitialized DB missing etl_runs table during pending recovery is also unverifiable
     sqlite3.connect(custom_db).close()
     with pytest.raises(load_mod.PublicationError) as exc_no_table:
-        run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=out_dir, db_path=custom_db)
+        run_pipeline(
+            as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=out_dir, db_path=custom_db
+        )
     assert committed_run_id in str(exc_no_table.value)
     assert _read_all_csv_bytes(out_dir) == nov17_csvs
     assert manifest_path.exists() and backup_dir.exists()
@@ -655,7 +830,9 @@ def test_missing_or_empty_warehouse_during_recovery_preserves_evidence(tmp_path,
 
     # 4. Restore the original database and retry -> committed run finishes cleanup and preserves Nov 17
     shutil.move(str(moved_db), str(custom_db))
-    res_restored = run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=out_dir, db_path=custom_db)
+    res_restored = run_pipeline(
+        as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=out_dir, db_path=custom_db
+    )
     assert res_restored["recovery_state"] == "cleaned_committed"
     assert res_restored["snapshot_status"] == "replayed_noop"
     assert _read_all_csv_bytes(out_dir) == nov17_csvs
@@ -673,7 +850,9 @@ def test_cross_directory_recovery_and_legacy_manifest_support(tmp_path, monkeypa
 
     abs_out = (dir_a / "output").resolve()
     abs_db = (abs_out / "warehouse.db").resolve()
-    cfg_nov17 = _write_rules(tmp_path, "rules_v11.yaml", rule_version="1.1.0", effective_date="2026-11-17", sql_score=70)
+    cfg_nov17 = _write_rules(
+        tmp_path, "rules_v11.yaml", rule_version="1.1.0", effective_date="2026-11-17", sql_score=70
+    )
 
     # 1. Publish Nov 16 baseline
     run_pipeline(as_of_date=AS_OF, output_dir=abs_out, db_path=abs_db)
@@ -707,7 +886,9 @@ def test_cross_directory_recovery_and_legacy_manifest_support(tmp_path, monkeypa
     )
     try:
         line = proc.stdout.readline().strip()
-        assert line == "REPLACED_ONE_REL", f"Unexpected child output: {line!r} stderr={proc.stderr.read()!r}"
+        assert line == "REPLACED_ONE_REL", (
+            f"Unexpected child output: {line!r} stderr={proc.stderr.read()!r}"
+        )
         proc.kill()
         proc.wait(timeout=10)
     finally:
@@ -717,7 +898,9 @@ def test_cross_directory_recovery_and_legacy_manifest_support(tmp_path, monkeypa
 
     # 3. Retry from dir_b against the same destination using absolute paths
     monkeypatch.chdir(dir_b)
-    res_retry = run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=abs_out, db_path=abs_db)
+    res_retry = run_pipeline(
+        as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=abs_out, db_path=abs_db
+    )
     assert res_retry["recovery_state"] == "rolled_back_uncommitted"
     assert res_retry["snapshot_status"] == "published"
     assert list(dir_b.iterdir()) == []
@@ -726,25 +909,49 @@ def test_cross_directory_recovery_and_legacy_manifest_support(tmp_path, monkeypa
     assert list(abs_out.glob(".backup_*")) == []
 
     clean_out = tmp_path / "clean_nov17"
-    run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=clean_out, db_path=clean_out / "warehouse.db")
+    run_pipeline(
+        as_of_date=NEXT_DAY,
+        config_path=cfg_nov17,
+        output_dir=clean_out,
+        db_path=clean_out / "warehouse.db",
+    )
     assert _read_all_csv_bytes(abs_out) == _read_all_csv_bytes(clean_out)
 
     # Repeatable rerun & preserved Nov 16 snapshots
-    assert run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=abs_out, db_path=abs_db)["snapshot_status"] == "replayed_noop"
+    assert (
+        run_pipeline(
+            as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=abs_out, db_path=abs_db
+        )["snapshot_status"]
+        == "replayed_noop"
+    )
     conn = sqlite3.connect(abs_db)
-    assert conn.execute("SELECT COUNT(*) FROM fact_lead_lifecycle_snapshots WHERE as_of_date='2026-11-16'").fetchone()[0] == 240
+    assert (
+        conn.execute(
+            "SELECT COUNT(*) FROM fact_lead_lifecycle_snapshots WHERE as_of_date='2026-11-16'"
+        ).fetchone()[0]
+        == 240
+    )
     conn.close()
 
     # 4. Committed cleanup retry started from dir_a with relative paths, finished from dir_b
     monkeypatch.chdir(dir_a)
     real_remove = load_mod._remove_path
-    monkeypatch.setattr(load_mod, "_remove_path", lambda _p: (_ for _ in ()).throw(OSError("cleanup interrupted")))
-    res_comm = run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=Path("output"), db_path=Path("output/warehouse.db"))
+    monkeypatch.setattr(
+        load_mod, "_remove_path", lambda _p: (_ for _ in ()).throw(OSError("cleanup interrupted"))
+    )
+    res_comm = run_pipeline(
+        as_of_date=NEXT_DAY,
+        config_path=cfg_nov17,
+        output_dir=Path("output"),
+        db_path=Path("output/warehouse.db"),
+    )
     assert res_comm["cleanup_warning"] is not None
     monkeypatch.setattr(load_mod, "_remove_path", real_remove)
 
     monkeypatch.chdir(dir_b)
-    res_clean_b = run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=abs_out, db_path=abs_db)
+    res_clean_b = run_pipeline(
+        as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=abs_out, db_path=abs_db
+    )
     assert res_clean_b["recovery_state"] == "cleaned_committed"
     assert list(dir_b.iterdir()) == []
     assert not (abs_out / MANIFEST_FILENAME).exists()
@@ -777,7 +984,9 @@ def test_cross_directory_recovery_and_legacy_manifest_support(tmp_path, monkeypa
     }
     (abs_out / MANIFEST_FILENAME).write_text(json.dumps(legacy_manifest), encoding="utf-8")
 
-    res_legacy = run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=abs_out, db_path=abs_db)
+    res_legacy = run_pipeline(
+        as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=abs_out, db_path=abs_db
+    )
     assert res_legacy["recovery_state"] == "rolled_back_uncommitted"
     assert svc_file.read_bytes() == orig_svc_bytes
     assert list(dir_b.iterdir()) == []
@@ -788,8 +997,8 @@ def test_cross_directory_recovery_and_legacy_manifest_support(tmp_path, monkeypa
         "as_of_date": "2026-11-17",
         "output_dir": str(abs_out),
         "db_path": str(abs_db),
-        "staging_dir": f"output/.staging_badlegacy",
-        "backup_dir": f"output/.backup_badlegacy",
+        "staging_dir": "output/.staging_badlegacy",
+        "backup_dir": "output/.backup_badlegacy",
         "targets": [{"live_path": "../escape.csv", "backup_rel": None, "was_absent": True}],
     }
     (abs_out / MANIFEST_FILENAME).write_text(json.dumps(bad_legacy), encoding="utf-8")

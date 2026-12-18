@@ -233,7 +233,9 @@ def _verify_run_commit_state(db_path: Path, run_id: str) -> str:
                 return "committed"
         return "uncommitted"
     except sqlite3.Error as exc:
-        logger.error("Unable to verify commit state for run_id=%s in %s: %s", run_id, resolved_db, exc)
+        logger.error(
+            "Unable to verify commit state for run_id=%s in %s: %s", run_id, resolved_db, exc
+        )
         return "unverifiable"
     finally:
         if conn is not None:
@@ -309,7 +311,9 @@ def _validate_manifest_destination(
     def _resolve_work_subdir(raw_val: Any, expected_prefix: str) -> Path:
         raw_str = str(raw_val or "").strip()
         if not raw_str:
-            raise PublicationError(f"Recovery manifest for run_id={run_id} missing {expected_prefix} path.")
+            raise PublicationError(
+                f"Recovery manifest for run_id={run_id} missing {expected_prefix} path."
+            )
         p = Path(raw_str)
         if p.is_absolute():
             norm = p.resolve()
@@ -385,7 +389,9 @@ def _validate_manifest_destination(
             norm_live = (resolved_out / matched_rel).resolve()
 
         if not was_absent and norm_rel is None:
-            raise PublicationError(f"Missing backup_rel for existing target '{norm_live}' in run_id={run_id}.")
+            raise PublicationError(
+                f"Missing backup_rel for existing target '{norm_live}' in run_id={run_id}."
+            )
 
         norm_targets.append(
             {
@@ -443,7 +449,9 @@ def recover_unfinished_publication(output_dir: Path, db_path: Path) -> str:
         _cleanup_recovery_artifacts(manifest_path, manifest)
         return "cleaned_committed"
 
-    logger.warning("Found uncommitted manifest for run_id=%s; restoring previous live files.", run_id)
+    logger.warning(
+        "Found uncommitted manifest for run_id=%s; restoring previous live files.", run_id
+    )
     _restore_from_manifest(manifest)
     _cleanup_recovery_artifacts(manifest_path, manifest)
     return "rolled_back_uncommitted"
@@ -517,12 +525,18 @@ def _stage_and_validate_exports(
             for row in reader:
                 lid = row["lead_id"]
                 if lid in seen_lead_ids:
-                    raise PublicationError(f"Duplicate lead_id {lid} detected across staged queues.")
+                    raise PublicationError(
+                        f"Duplicate lead_id {lid} detected across staged queues."
+                    )
                 seen_lead_ids.add(lid)
                 if not row["routing_reason"].strip():
-                    raise PublicationError(f"Missing routing_reason for lead {lid} in {staged_path.name}.")
+                    raise PublicationError(
+                        f"Missing routing_reason for lead {lid} in {staged_path.name}."
+                    )
                 if row["as_of_date"] != as_of_date:
-                    raise PublicationError(f"Mismatched as_of_date for lead {lid} in {staged_path.name}.")
+                    raise PublicationError(
+                        f"Mismatched as_of_date for lead {lid} in {staged_path.name}."
+                    )
 
     if seen_lead_ids != expected_lead_ids:
         raise PublicationError(
@@ -658,7 +672,10 @@ def publish_run(
                         "Historical snapshots are immutable; use a new effective date or original inputs/rules."
                     )
                 snapshot_status = "replayed_noop"
-                logger.info("Snapshot for %s already published with identical decisions (no-op).", as_of_date)
+                logger.info(
+                    "Snapshot for %s already published with identical decisions (no-op).",
+                    as_of_date,
+                )
             else:
                 snapshot_status = "published"
 
@@ -794,10 +811,21 @@ def publish_run(
                 VALUES (?, ?, ?, ?, ?)
                 """,
                 [
-                    (r.source_table, r.record_id, r.original_lead_id, r.reject_reason, r.raw_payload)
+                    (
+                        r.source_table,
+                        r.record_id,
+                        r.original_lead_id,
+                        r.reject_reason,
+                        r.raw_payload,
+                    )
                     for r in sorted(
                         rejects,
-                        key=lambda x: (x.source_table, x.record_id, x.original_lead_id, x.reject_reason),
+                        key=lambda x: (
+                            x.source_table,
+                            x.record_id,
+                            x.original_lead_id,
+                            x.reject_reason,
+                        ),
                     )
                 ],
             )

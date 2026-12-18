@@ -63,7 +63,12 @@ def test_scoring_recency_boundary_90_vs_91_days_and_breakdown_reconciliation():
     acts = [
         {"activity_id": "A1", "lead_id": "L1", "activity_type": "web_visit", "activity_date": d90},
         {"activity_id": "A2", "lead_id": "L1", "activity_type": "web_visit", "activity_date": d91},
-        {"activity_id": "A3", "lead_id": "L1", "activity_type": "demo_request", "activity_date": d90},
+        {
+            "activity_id": "A3",
+            "lead_id": "L1",
+            "activity_type": "demo_request",
+            "activity_date": d90,
+        },
     ]
     scores = compute_lead_scores(acts, AS_OF, RULES.scoring)
     scores2, breakdowns = compute_lead_score_details(acts, AS_OF, RULES.scoring)
@@ -79,8 +84,24 @@ def test_scoring_recency_boundary_90_vs_91_days_and_breakdown_reconciliation():
 
 def test_customer_precedence_service_beats_renewal_and_keeps_renewal_flag():
     lead = _lead("L1")
-    orders = [{"order_id": "O1", "lead_id": "L1", "order_date": "2025-12-15", "amount": 60000.0, "contract_end_date": "2026-12-15"}]
-    tickets = [{"ticket_id": "T00053", "lead_id": "L1", "opened_date": "2026-11-10", "status": "Escalated", "severity": "Low"}]
+    orders = [
+        {
+            "order_id": "O1",
+            "lead_id": "L1",
+            "order_date": "2025-12-15",
+            "amount": 60000.0,
+            "contract_end_date": "2026-12-15",
+        }
+    ]
+    tickets = [
+        {
+            "ticket_id": "T00053",
+            "lead_id": "L1",
+            "opened_date": "2026-11-10",
+            "status": "Escalated",
+            "severity": "Low",
+        }
+    ]
     dec = _route_one(lead, orders=orders, tickets=tickets)
     assert dec["lifecycle_stage"] == "Customer – At-Risk / Support"
     assert dec["assigned_team"] == TEAM_SERVICE
@@ -98,20 +119,87 @@ def test_customer_renewal_boundaries_15_and_60_days():
     d61 = (AS_OF + timedelta(days=61)).isoformat()
     d_lapsed = (AS_OF - timedelta(days=1)).isoformat()
 
-    dec15 = _route_one(_lead(), orders=[{"order_id": "O1", "lead_id": "L1", "order_date": "2025-11-01", "amount": 10000.0, "contract_end_date": d15}])
+    dec15 = _route_one(
+        _lead(),
+        orders=[
+            {
+                "order_id": "O1",
+                "lead_id": "L1",
+                "order_date": "2025-11-01",
+                "amount": 10000.0,
+                "contract_end_date": d15,
+            }
+        ],
+    )
     assert dec15["priority"] == "Critical" and dec15["action_due_date"] == "2026-11-16"
 
-    dec16 = _route_one(_lead(), orders=[{"order_id": "O1", "lead_id": "L1", "order_date": "2025-11-01", "amount": 10000.0, "contract_end_date": d16}])
-    assert dec16["assigned_team"] == TEAM_RENEWALS and dec16["priority"] == "High" and dec16["action_due_date"] == "2026-11-17"
+    dec16 = _route_one(
+        _lead(),
+        orders=[
+            {
+                "order_id": "O1",
+                "lead_id": "L1",
+                "order_date": "2025-11-01",
+                "amount": 10000.0,
+                "contract_end_date": d16,
+            }
+        ],
+    )
+    assert (
+        dec16["assigned_team"] == TEAM_RENEWALS
+        and dec16["priority"] == "High"
+        and dec16["action_due_date"] == "2026-11-17"
+    )
 
-    dec60 = _route_one(_lead(), orders=[{"order_id": "O1", "lead_id": "L1", "order_date": "2025-11-01", "amount": 10000.0, "contract_end_date": d60}])
+    dec60 = _route_one(
+        _lead(),
+        orders=[
+            {
+                "order_id": "O1",
+                "lead_id": "L1",
+                "order_date": "2025-11-01",
+                "amount": 10000.0,
+                "contract_end_date": d60,
+            }
+        ],
+    )
     assert dec60["assigned_team"] == TEAM_RENEWALS and dec60["in_renewal_window"] == 1
 
-    dec61 = _route_one(_lead(), orders=[{"order_id": "O1", "lead_id": "L1", "order_date": "2025-11-01", "amount": 10000.0, "contract_end_date": d61}])
-    assert dec61["assigned_team"] == TEAM_ACCOUNT_MGMT and dec61["in_renewal_window"] == 0 and dec61["action_due_date"] == "2026-11-19"
+    dec61 = _route_one(
+        _lead(),
+        orders=[
+            {
+                "order_id": "O1",
+                "lead_id": "L1",
+                "order_date": "2025-11-01",
+                "amount": 10000.0,
+                "contract_end_date": d61,
+            }
+        ],
+    )
+    assert (
+        dec61["assigned_team"] == TEAM_ACCOUNT_MGMT
+        and dec61["in_renewal_window"] == 0
+        and dec61["action_due_date"] == "2026-11-19"
+    )
 
-    dec_lapsed = _route_one(_lead(), orders=[{"order_id": "O1", "lead_id": "L1", "order_date": "2025-11-01", "amount": 10000.0, "contract_end_date": d_lapsed}])
-    assert dec_lapsed["assigned_team"] == TEAM_WINBACK and dec_lapsed["lifecycle_stage"] == "Customer – Lapsed" and dec_lapsed["action_due_date"] == "2026-11-17"
+    dec_lapsed = _route_one(
+        _lead(),
+        orders=[
+            {
+                "order_id": "O1",
+                "lead_id": "L1",
+                "order_date": "2025-11-01",
+                "amount": 10000.0,
+                "contract_end_date": d_lapsed,
+            }
+        ],
+    )
+    assert (
+        dec_lapsed["assigned_team"] == TEAM_WINBACK
+        and dec_lapsed["lifecycle_stage"] == "Customer – Lapsed"
+        and dec_lapsed["action_due_date"] == "2026-11-17"
+    )
 
 
 def test_customer_onboarding_boundary_30_vs_31_days():
@@ -119,10 +207,32 @@ def test_customer_onboarding_boundary_30_vs_31_days():
     d31 = (AS_OF - timedelta(days=31)).isoformat()
     future_end = "2027-10-01"
 
-    dec30 = _route_one(_lead(), orders=[{"order_id": "O1", "lead_id": "L1", "order_date": d30, "amount": 10000.0, "contract_end_date": future_end}])
+    dec30 = _route_one(
+        _lead(),
+        orders=[
+            {
+                "order_id": "O1",
+                "lead_id": "L1",
+                "order_date": d30,
+                "amount": 10000.0,
+                "contract_end_date": future_end,
+            }
+        ],
+    )
     assert dec30["assigned_team"] == TEAM_ONBOARDING and dec30["action_due_date"] == "2026-11-17"
 
-    dec31 = _route_one(_lead(), orders=[{"order_id": "O1", "lead_id": "L1", "order_date": d31, "amount": 10000.0, "contract_end_date": future_end}])
+    dec31 = _route_one(
+        _lead(),
+        orders=[
+            {
+                "order_id": "O1",
+                "lead_id": "L1",
+                "order_date": d31,
+                "amount": 10000.0,
+                "contract_end_date": future_end,
+            }
+        ],
+    )
     assert dec31["assigned_team"] == TEAM_ACCOUNT_MGMT
 
 
@@ -134,7 +244,15 @@ def test_disqualified_suppressed_has_blank_due_date_unless_open_opportunity():
 
     dec_opp = _route_one(
         _lead(lead_status="Disqualified", company_size=100),
-        opps=[{"opp_id": "P1", "lead_id": "L1", "stage": "Proposal", "amount": 50000.0, "close_date": "2026-12-20"}],
+        opps=[
+            {
+                "opp_id": "P1",
+                "lead_id": "L1",
+                "stage": "Proposal",
+                "amount": 50000.0,
+                "close_date": "2026-12-20",
+            }
+        ],
     )
     assert dec_opp["lifecycle_stage"] == "Opportunity"
     assert dec_opp["assigned_team"] == TEAM_ENTERPRISE_SALES
@@ -143,46 +261,121 @@ def test_disqualified_suppressed_has_blank_due_date_unless_open_opportunity():
 
 
 def test_enterprise_vs_inside_sales_boundaries_and_missing_company_size():
-    opp_small = [{"opp_id": "P1", "lead_id": "L1", "stage": "Qualification", "amount": 49999.0, "close_date": "2026-12-01"}]
-    opp_big = [{"opp_id": "P1", "lead_id": "L1", "stage": "Qualification", "amount": 50000.0, "close_date": "2026-12-01"}]
+    opp_small = [
+        {
+            "opp_id": "P1",
+            "lead_id": "L1",
+            "stage": "Qualification",
+            "amount": 49999.0,
+            "close_date": "2026-12-01",
+        }
+    ]
+    opp_big = [
+        {
+            "opp_id": "P1",
+            "lead_id": "L1",
+            "stage": "Qualification",
+            "amount": 50000.0,
+            "close_date": "2026-12-01",
+        }
+    ]
 
-    assert _route_one(_lead(company_size=None), opps=opp_small)["assigned_team"] == TEAM_INSIDE_SALES
+    assert (
+        _route_one(_lead(company_size=None), opps=opp_small)["assigned_team"] == TEAM_INSIDE_SALES
+    )
     assert _route_one(_lead(company_size=499), opps=opp_small)["assigned_team"] == TEAM_INSIDE_SALES
-    assert _route_one(_lead(company_size=500), opps=opp_small)["assigned_team"] == TEAM_ENTERPRISE_SALES
-    assert _route_one(_lead(company_size=None), opps=opp_big)["assigned_team"] == TEAM_ENTERPRISE_SALES
+    assert (
+        _route_one(_lead(company_size=500), opps=opp_small)["assigned_team"]
+        == TEAM_ENTERPRISE_SALES
+    )
+    assert (
+        _route_one(_lead(company_size=None), opps=opp_big)["assigned_team"] == TEAM_ENTERPRISE_SALES
+    )
 
 
 def test_sql_mql_subscriber_dormant_closed_lost_and_month_end_rollover():
     acts_60 = [
-        {"activity_id": "A1", "lead_id": "L1", "activity_type": "demo_request", "activity_date": "2026-11-10"},
-        {"activity_id": "A2", "lead_id": "L1", "activity_type": "form_submit", "activity_date": "2026-11-10"},
-        {"activity_id": "A3", "lead_id": "L1", "activity_type": "email_open", "activity_date": "2026-11-10"},
-        {"activity_id": "A4", "lead_id": "L1", "activity_type": "email_open", "activity_date": "2026-11-10"},
+        {
+            "activity_id": "A1",
+            "lead_id": "L1",
+            "activity_type": "demo_request",
+            "activity_date": "2026-11-10",
+        },
+        {
+            "activity_id": "A2",
+            "lead_id": "L1",
+            "activity_type": "form_submit",
+            "activity_date": "2026-11-10",
+        },
+        {
+            "activity_id": "A3",
+            "lead_id": "L1",
+            "activity_type": "email_open",
+            "activity_date": "2026-11-10",
+        },
+        {
+            "activity_id": "A4",
+            "lead_id": "L1",
+            "activity_type": "email_open",
+            "activity_date": "2026-11-10",
+        },
     ]
     dec_sql = _route_one(_lead(), acts=acts_60)
     assert dec_sql["lifecycle_stage"] == "Sales-qualified lead (SQL)"
     assert dec_sql["action_due_date"] == "2026-11-17"
 
     acts_25 = [
-        {"activity_id": "A1", "lead_id": "L1", "activity_type": "call", "activity_date": "2026-11-10"},
-        {"activity_id": "A2", "lead_id": "L1", "activity_type": "email_open", "activity_date": "2026-11-10"},
+        {
+            "activity_id": "A1",
+            "lead_id": "L1",
+            "activity_type": "call",
+            "activity_date": "2026-11-10",
+        },
+        {
+            "activity_id": "A2",
+            "lead_id": "L1",
+            "activity_type": "email_open",
+            "activity_date": "2026-11-10",
+        },
     ]
     dec_mql = _route_one(_lead(), acts=acts_25)
     assert dec_mql["lifecycle_stage"] == "Marketing-qualified lead (MQL)"
     assert dec_mql["assigned_team"] == TEAM_MARKETING_NURTURE
     assert dec_mql["action_due_date"] == "2026-11-19"
 
-    dec_sub = _route_one(_lead(), acts=[{"activity_id": "A1", "lead_id": "L1", "activity_type": "web_visit", "activity_date": "2026-11-10"}])
+    dec_sub = _route_one(
+        _lead(),
+        acts=[
+            {
+                "activity_id": "A1",
+                "lead_id": "L1",
+                "activity_type": "web_visit",
+                "activity_date": "2026-11-10",
+            }
+        ],
+    )
     assert dec_sub["lifecycle_stage"] == "Subscriber" and dec_sub["action_due_date"] == "2026-11-23"
 
     dec_lost = _route_one(_lead(lead_status="Lost"))
-    assert dec_lost["lifecycle_stage"] == "Closed Lost" and dec_lost["assigned_team"] == TEAM_REACTIVATION and dec_lost["action_due_date"] == "2026-11-23"
+    assert (
+        dec_lost["lifecycle_stage"] == "Closed Lost"
+        and dec_lost["assigned_team"] == TEAM_REACTIVATION
+        and dec_lost["action_due_date"] == "2026-11-23"
+    )
 
     old_date = (AS_OF - timedelta(days=91)).isoformat()
     dec_dormant = _route_one(_lead(created_date=old_date))
-    assert dec_dormant["lifecycle_stage"] == "Dormant" and dec_dormant["assigned_team"] == TEAM_REACTIVATION
+    assert (
+        dec_dormant["lifecycle_stage"] == "Dormant"
+        and dec_dormant["assigned_team"] == TEAM_REACTIVATION
+    )
 
     # Month-end rollover check (2026-11-30 + 1d -> 2026-12-01; + 7d -> 2026-12-07)
     nov30 = date(2026, 11, 30)
-    assert _route_one(_lead(created_date="2026-11-30"), acts=acts_60, as_of=nov30)["action_due_date"] == "2026-12-01"
-    assert _route_one(_lead(created_date="2026-11-30"), as_of=nov30)["action_due_date"] == "2026-12-07"
+    assert (
+        _route_one(_lead(created_date="2026-11-30"), acts=acts_60, as_of=nov30)["action_due_date"]
+        == "2026-12-01"
+    )
+    assert (
+        _route_one(_lead(created_date="2026-11-30"), as_of=nov30)["action_due_date"] == "2026-12-07"
+    )

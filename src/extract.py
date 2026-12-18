@@ -73,7 +73,9 @@ EXPECTED_HEADERS: Dict[str, Tuple[str, ...]] = {
 }
 
 
-def read_csv_rows(path: Path, expected_headers: Tuple[str, ...] | None = None) -> List[Dict[str, str]]:
+def read_csv_rows(
+    path: Path, expected_headers: Tuple[str, ...] | None = None
+) -> List[Dict[str, str]]:
     """Read a UTF-8 CSV file after validating its header row.
 
     Allows reordered columns, UTF-8 BOM, and extra named columns.
@@ -100,7 +102,9 @@ def read_csv_rows(path: Path, expected_headers: Tuple[str, ...] | None = None) -
         counts = Counter(normalized)
         duplicates = sorted(name for name, cnt in counts.items() if cnt > 1)
         if duplicates:
-            raise HeaderValidationError(f"{path.name}: duplicate header(s): {', '.join(duplicates)}")
+            raise HeaderValidationError(
+                f"{path.name}: duplicate header(s): {', '.join(duplicates)}"
+            )
 
         if expected_headers is not None:
             present = set(normalized)

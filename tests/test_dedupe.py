@@ -35,7 +35,14 @@ def _lead(lead_id, email, created_date, **overrides):
 def test_dedupe_keeps_earliest_date_and_backfills_missing_fields():
     raw = [
         _lead("L0050", "jane@acme.com", "2026-06-01", phone="", company_size="", owner=""),
-        _lead("L9001", " JANE@ACME.COM ", "2026-11-10", phone="+1 555-999-8888", company_size="650", owner="m.chen"),
+        _lead(
+            "L9001",
+            " JANE@ACME.COM ",
+            "2026-11-10",
+            phone="+1 555-999-8888",
+            company_size="650",
+            owner="m.chen",
+        ),
     ]
     leads, id_map, merges, rejects, stats = clean_and_dedupe_leads(raw, AS_OF)
 
@@ -72,11 +79,36 @@ def test_child_remapping_and_quarantine():
     assert lead_rejects[0].reject_reason == "missing_email"
 
     raw_acts = [
-        {"activity_id": "A1", "lead_id": "L9000", "activity_type": "demo_request", "activity_date": "2026-11-01"},
-        {"activity_id": "A1", "lead_id": "L9000", "activity_type": "demo_request", "activity_date": "2026-11-01"},
-        {"activity_id": "A2", "lead_id": "L0001", "activity_type": "web_visit", "activity_date": "2026-12-01"},
-        {"activity_id": "A3", "lead_id": "L8000", "activity_type": "web_visit", "activity_date": "2026-10-01"},
-        {"activity_id": "A4", "lead_id": "L7777", "activity_type": "web_visit", "activity_date": "2026-10-01"},
+        {
+            "activity_id": "A1",
+            "lead_id": "L9000",
+            "activity_type": "demo_request",
+            "activity_date": "2026-11-01",
+        },
+        {
+            "activity_id": "A1",
+            "lead_id": "L9000",
+            "activity_type": "demo_request",
+            "activity_date": "2026-11-01",
+        },
+        {
+            "activity_id": "A2",
+            "lead_id": "L0001",
+            "activity_type": "web_visit",
+            "activity_date": "2026-12-01",
+        },
+        {
+            "activity_id": "A3",
+            "lead_id": "L8000",
+            "activity_type": "web_visit",
+            "activity_date": "2026-10-01",
+        },
+        {
+            "activity_id": "A4",
+            "lead_id": "L7777",
+            "activity_type": "web_visit",
+            "activity_date": "2026-10-01",
+        },
     ]
     acts, act_rejects, _ = clean_and_remap_activities(raw_acts, valid_ids, id_map, AS_OF)
     assert len(acts) == 1
@@ -90,15 +122,33 @@ def test_child_remapping_and_quarantine():
     ]
 
     raw_orders = [
-        {"order_id": "O1", "lead_id": "L9000", "order_date": "2026-10-01", "amount": "$50,000", "contract_end_date": "2027-10-01"},
-        {"order_id": "O2", "lead_id": "L7777", "order_date": "2026-10-01", "amount": "5000", "contract_end_date": "2027-10-01"},
+        {
+            "order_id": "O1",
+            "lead_id": "L9000",
+            "order_date": "2026-10-01",
+            "amount": "$50,000",
+            "contract_end_date": "2027-10-01",
+        },
+        {
+            "order_id": "O2",
+            "lead_id": "L7777",
+            "order_date": "2026-10-01",
+            "amount": "5000",
+            "contract_end_date": "2027-10-01",
+        },
     ]
     orders, ord_rejects, _ = clean_and_remap_orders(raw_orders, valid_ids, id_map, AS_OF)
     assert len(orders) == 1 and orders[0]["lead_id"] == "L0001" and orders[0]["amount"] == 50000.0
     assert len(ord_rejects) == 1 and ord_rejects[0].reject_reason == "orphan_or_rejected_lead_id"
 
     raw_tickets = [
-        {"ticket_id": "T1", "lead_id": "L7777", "opened_date": "2026-10-01", "status": "Open", "severity": "High"},
+        {
+            "ticket_id": "T1",
+            "lead_id": "L7777",
+            "opened_date": "2026-10-01",
+            "status": "Open",
+            "severity": "High",
+        },
     ]
     tickets, tkt_rejects, _ = clean_and_remap_tickets(raw_tickets, valid_ids, id_map, AS_OF)
     assert tickets == []

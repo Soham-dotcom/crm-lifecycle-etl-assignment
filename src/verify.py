@@ -14,7 +14,6 @@ from typing import Any, Dict, List, Tuple
 from src.pipeline import PROJECT_ROOT, run_pipeline
 from src.routing import TEAM_FILENAMES, TEAM_SUPPRESSED
 
-
 BUSINESS_TABLES: Tuple[str, ...] = (
     "dim_leads",
     "lead_id_map",
@@ -96,11 +95,15 @@ def verify_pipeline(
 
         # 1. Idempotency checks
         if run2["snapshot_status"] != "replayed_noop":
-            raise AssertionError(f"Expected second run snapshot_status='replayed_noop', got {run2['snapshot_status']}")
+            raise AssertionError(
+                f"Expected second run snapshot_status='replayed_noop', got {run2['snapshot_status']}"
+            )
         if csv_run1 != csv_run2:
             raise AssertionError("Exported CSV bytes changed between identical Run 1 and Run 2.")
         if db_run1 != db_run2:
-            raise AssertionError("Warehouse business tables, snapshots, or rejects changed between Run 1 and Run 2.")
+            raise AssertionError(
+                "Warehouse business tables, snapshots, or rejects changed between Run 1 and Run 2."
+            )
 
         conn = sqlite3.connect(db_path)
         try:
@@ -112,7 +115,9 @@ def verify_pipeline(
                 raise AssertionError(f"SQLite integrity_check failed: {integrity}")
             fk_issues = conn.execute("PRAGMA foreign_key_check").fetchall()
             if fk_issues:
-                raise AssertionError(f"SQLite foreign_key_check found {len(fk_issues)} violation(s).")
+                raise AssertionError(
+                    f"SQLite foreign_key_check found {len(fk_issues)} violation(s)."
+                )
 
             # 3. Active reporting date matches requested --as-of-date
             active_date = conn.execute("SELECT MAX(as_of_date) FROM lead_routing").fetchone()[0]
@@ -122,7 +127,9 @@ def verify_pipeline(
                 )
 
             # 4. ID remapping & lead assignment checks
-            merged_ids = {r[0] for r in conn.execute("SELECT original_lead_id FROM lead_id_map").fetchall()}
+            merged_ids = {
+                r[0] for r in conn.execute("SELECT original_lead_id FROM lead_id_map").fetchall()
+            }
             for tbl in ("fact_activities", "fact_opportunities", "fact_orders", "fact_tickets"):
                 stray = conn.execute(
                     f"SELECT COUNT(*) FROM {tbl} WHERE lead_id IN (SELECT original_lead_id FROM lead_id_map)"
@@ -136,7 +143,9 @@ def verify_pipeline(
                 raise AssertionError("Surviving leads and routed leads do not match 1:1.")
 
             # 5. Queue CSV checks: 1 assignment per lead, suppression, due dates, score breakdown reconciliation
-            expected_files = {f"queues/{fname}" for fname in TEAM_FILENAMES.values()} | {"rejects.csv"}
+            expected_files = {f"queues/{fname}" for fname in TEAM_FILENAMES.values()} | {
+                "rejects.csv"
+            }
             if set(csv_run1.keys()) != expected_files:
                 raise AssertionError(f"Unexpected exported file set: {sorted(csv_run1.keys())}")
 
@@ -157,12 +166,16 @@ def verify_pipeline(
                         if team == TEAM_SUPPRESSED:
                             suppressed_count += 1
                             if row["action_due_date"] != "":
-                                raise AssertionError(f"Suppressed lead {row['lead_id']} must have blank action_due_date.")
+                                raise AssertionError(
+                                    f"Suppressed lead {row['lead_id']} must have blank action_due_date."
+                                )
                         else:
                             actionable_count += 1
                             date.fromisoformat(row["action_due_date"])
                             if not row["recommended_action"].strip():
-                                raise AssertionError(f"Missing recommended_action for {row['lead_id']}.")
+                                raise AssertionError(
+                                    f"Missing recommended_action for {row['lead_id']}."
+                                )
 
             if len(queued_ids) != len(surviving_ids) or set(queued_ids) != surviving_ids:
                 raise AssertionError("Queued lead_ids do not match surviving leads 1:1.")
@@ -270,7 +283,9 @@ def verify_pipeline(
 
 
 def _print_report(report: Dict[str, Any]) -> None:
-    print(f"=== CRM Lifecycle ETL Verification PASSED ({report['as_of_date']}, rules v{report['rule_version']}) ===")
+    print(
+        f"=== CRM Lifecycle ETL Verification PASSED ({report['as_of_date']}, rules v{report['rule_version']}) ==="
+    )
     print("Source Reconciliation:")
     for tbl, st in report["tables"].items():
         print(
@@ -297,8 +312,12 @@ def _print_report(report: Dict[str, Any]) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Verify CRM Lifecycle ETL idempotency, integrity, and SQL results.")
-    parser.add_argument("--as-of-date", required=True, help="Reference date (YYYY-MM-DD), e.g. 2026-11-16.")
+    parser = argparse.ArgumentParser(
+        description="Verify CRM Lifecycle ETL idempotency, integrity, and SQL results."
+    )
+    parser.add_argument(
+        "--as-of-date", required=True, help="Reference date (YYYY-MM-DD), e.g. 2026-11-16."
+    )
     parser.add_argument("--raw-dir", type=Path, default=PROJECT_ROOT / "data" / "raw")
     parser.add_argument("--config", type=Path, default=PROJECT_ROOT / "config" / "rules.yaml")
     args = parser.parse_args()

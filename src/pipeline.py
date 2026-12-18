@@ -42,7 +42,9 @@ def _assert_reconciled(table_name: str, stats: TableStats) -> None:
         )
 
 
-def _write_failed_leads_report(output_dir: Path, as_of_iso: str, lead_rejects: List[RejectRecord]) -> Path:
+def _write_failed_leads_report(
+    output_dir: Path, as_of_iso: str, lead_rejects: List[RejectRecord]
+) -> Path:
     """Persist rejected lead rows in an isolated diagnostic file outside live queues/exports."""
     failed_dir = output_dir.resolve() / ".failed_runs"
     failed_dir.mkdir(parents=True, exist_ok=True)
@@ -90,13 +92,19 @@ def run_pipeline(
     raw = extract_all(raw_dir)
 
     # 3. Clean, deduplicate leads, remap child foreign keys, and quarantine rejects
-    leads, id_map, merge_records, lead_rejects, lead_stats = clean_and_dedupe_leads(raw["leads"], as_of_date)
+    leads, id_map, merge_records, lead_rejects, lead_stats = clean_and_dedupe_leads(
+        raw["leads"], as_of_date
+    )
     if len(leads) == 0:
         reason_counts = Counter(r.reject_reason for r in lead_rejects)
-        reason_summary = ", ".join(f"{reason}={cnt}" for reason, cnt in sorted(reason_counts.items())) or "none"
+        reason_summary = (
+            ", ".join(f"{reason}={cnt}" for reason, cnt in sorted(reason_counts.items())) or "none"
+        )
         report_note = ""
         try:
-            report_path = _write_failed_leads_report(output_dir, as_of_date.isoformat(), lead_rejects)
+            report_path = _write_failed_leads_report(
+                output_dir, as_of_date.isoformat(), lead_rejects
+            )
             report_note = f" Diagnostic rejects saved to {report_path}."
         except OSError as exc:
             logger.warning("Could not write isolated failed-run report: %s", exc)
@@ -147,7 +155,9 @@ def run_pipeline(
     )
 
     if len(decisions) != len(leads) or len({d["lead_id"] for d in decisions}) != len(leads):
-        raise RuntimeError("Routing invariant failed: every surviving lead must receive exactly one decision.")
+        raise RuntimeError(
+            "Routing invariant failed: every surviving lead must receive exactly one decision."
+        )
 
     stage_counts = dict(Counter(d["lifecycle_stage"] for d in decisions))
     team_counts_preview = dict(Counter(d["assigned_team"] for d in decisions))

@@ -60,7 +60,9 @@ def _to_json(row: Dict[str, str]) -> str:
 def clean_and_dedupe_leads(
     raw_leads: List[Dict[str, str]],
     as_of_date: date,
-) -> Tuple[List[Dict[str, Any]], Dict[str, str], List[Dict[str, str]], List[RejectRecord], TableStats]:
+) -> Tuple[
+    List[Dict[str, Any]], Dict[str, str], List[Dict[str, str]], List[RejectRecord], TableStats
+]:
     """Clean leads, quarantine invalid rows, and deduplicate by normalized email.
 
     Deduplication rule:
@@ -78,26 +80,36 @@ def clean_and_dedupe_leads(
             rejects.append(RejectRecord("leads", "", "", "missing_lead_id", _to_json(row)))
             continue
         if lead_id in seen_lead_ids:
-            rejects.append(RejectRecord("leads", lead_id, lead_id, "duplicate_lead_id", _to_json(row)))
+            rejects.append(
+                RejectRecord("leads", lead_id, lead_id, "duplicate_lead_id", _to_json(row))
+            )
             continue
         seen_lead_ids.add(lead_id)
 
         email, email_err = clean_email(row.get("email"))
         if email_err or email is None:
-            rejects.append(RejectRecord("leads", lead_id, lead_id, email_err or "invalid_email", _to_json(row)))
+            rejects.append(
+                RejectRecord("leads", lead_id, lead_id, email_err or "invalid_email", _to_json(row))
+            )
             continue
 
         created_dt = parse_date(row.get("created_date"))
         if created_dt is None:
-            rejects.append(RejectRecord("leads", lead_id, lead_id, "invalid_created_date", _to_json(row)))
+            rejects.append(
+                RejectRecord("leads", lead_id, lead_id, "invalid_created_date", _to_json(row))
+            )
             continue
         if created_dt > as_of_date:
-            rejects.append(RejectRecord("leads", lead_id, lead_id, "future_created_date", _to_json(row)))
+            rejects.append(
+                RejectRecord("leads", lead_id, lead_id, "future_created_date", _to_json(row))
+            )
             continue
 
         status = clean_lead_status(row.get("lead_status"))
         if status is None:
-            rejects.append(RejectRecord("leads", lead_id, lead_id, "invalid_lead_status", _to_json(row)))
+            rejects.append(
+                RejectRecord("leads", lead_id, lead_id, "invalid_lead_status", _to_json(row))
+            )
             continue
 
         valid_candidates.append(
@@ -126,7 +138,15 @@ def clean_and_dedupe_leads(
     id_map: Dict[str, str] = {}
     merge_records: List[Dict[str, str]] = []
 
-    backfill_fields = ("first_name", "last_name", "phone", "company", "company_size", "industry", "owner")
+    backfill_fields = (
+        "first_name",
+        "last_name",
+        "phone",
+        "company",
+        "company_size",
+        "industry",
+        "owner",
+    )
 
     for email, group in sorted(grouped.items()):
         group.sort(key=lambda r: (r["created_date"], r["lead_id"]))
@@ -185,29 +205,43 @@ def clean_and_remap_activities(
         orig_lid = (row.get("lead_id") or "").strip()
 
         if not act_id:
-            rejects.append(RejectRecord("activities", "", orig_lid, "missing_activity_id", _to_json(row)))
+            rejects.append(
+                RejectRecord("activities", "", orig_lid, "missing_activity_id", _to_json(row))
+            )
             continue
         if act_id in seen_ids:
-            rejects.append(RejectRecord("activities", act_id, orig_lid, "duplicate_activity_id", _to_json(row)))
+            rejects.append(
+                RejectRecord("activities", act_id, orig_lid, "duplicate_activity_id", _to_json(row))
+            )
             continue
         seen_ids.add(act_id)
 
         act_type = clean_activity_type(row.get("activity_type"))
         if act_type is None:
-            rejects.append(RejectRecord("activities", act_id, orig_lid, "invalid_activity_type", _to_json(row)))
+            rejects.append(
+                RejectRecord("activities", act_id, orig_lid, "invalid_activity_type", _to_json(row))
+            )
             continue
 
         act_dt = parse_date(row.get("activity_date"))
         if act_dt is None:
-            rejects.append(RejectRecord("activities", act_id, orig_lid, "invalid_activity_date", _to_json(row)))
+            rejects.append(
+                RejectRecord("activities", act_id, orig_lid, "invalid_activity_date", _to_json(row))
+            )
             continue
         if act_dt > as_of_date:
-            rejects.append(RejectRecord("activities", act_id, orig_lid, "future_activity_date", _to_json(row)))
+            rejects.append(
+                RejectRecord("activities", act_id, orig_lid, "future_activity_date", _to_json(row))
+            )
             continue
 
         resolved_lid = id_map.get(orig_lid, orig_lid)
         if resolved_lid not in valid_lead_ids:
-            rejects.append(RejectRecord("activities", act_id, orig_lid, "orphan_or_rejected_lead_id", _to_json(row)))
+            rejects.append(
+                RejectRecord(
+                    "activities", act_id, orig_lid, "orphan_or_rejected_lead_id", _to_json(row)
+                )
+            )
             continue
 
         cleaned.append(
@@ -245,32 +279,44 @@ def clean_and_remap_opportunities(
         orig_lid = (row.get("lead_id") or "").strip()
 
         if not opp_id:
-            rejects.append(RejectRecord("opportunities", "", orig_lid, "missing_opp_id", _to_json(row)))
+            rejects.append(
+                RejectRecord("opportunities", "", orig_lid, "missing_opp_id", _to_json(row))
+            )
             continue
         if opp_id in seen_ids:
-            rejects.append(RejectRecord("opportunities", opp_id, orig_lid, "duplicate_opp_id", _to_json(row)))
+            rejects.append(
+                RejectRecord("opportunities", opp_id, orig_lid, "duplicate_opp_id", _to_json(row))
+            )
             continue
         seen_ids.add(opp_id)
 
         stage = clean_opp_stage(row.get("stage"))
         if stage is None:
-            rejects.append(RejectRecord("opportunities", opp_id, orig_lid, "invalid_stage", _to_json(row)))
+            rejects.append(
+                RejectRecord("opportunities", opp_id, orig_lid, "invalid_stage", _to_json(row))
+            )
             continue
 
         amount = clean_amount(row.get("amount"))
         if amount is None:
-            rejects.append(RejectRecord("opportunities", opp_id, orig_lid, "invalid_amount", _to_json(row)))
+            rejects.append(
+                RejectRecord("opportunities", opp_id, orig_lid, "invalid_amount", _to_json(row))
+            )
             continue
 
         close_dt = parse_date(row.get("close_date"))
         if close_dt is None:
-            rejects.append(RejectRecord("opportunities", opp_id, orig_lid, "invalid_close_date", _to_json(row)))
+            rejects.append(
+                RejectRecord("opportunities", opp_id, orig_lid, "invalid_close_date", _to_json(row))
+            )
             continue
 
         resolved_lid = id_map.get(orig_lid, orig_lid)
         if resolved_lid not in valid_lead_ids:
             rejects.append(
-                RejectRecord("opportunities", opp_id, orig_lid, "orphan_or_rejected_lead_id", _to_json(row))
+                RejectRecord(
+                    "opportunities", opp_id, orig_lid, "orphan_or_rejected_lead_id", _to_json(row)
+                )
             )
             continue
 
@@ -314,34 +360,54 @@ def clean_and_remap_orders(
             rejects.append(RejectRecord("orders", "", orig_lid, "missing_order_id", _to_json(row)))
             continue
         if order_id in seen_ids:
-            rejects.append(RejectRecord("orders", order_id, orig_lid, "duplicate_order_id", _to_json(row)))
+            rejects.append(
+                RejectRecord("orders", order_id, orig_lid, "duplicate_order_id", _to_json(row))
+            )
             continue
         seen_ids.add(order_id)
 
         order_dt = parse_date(row.get("order_date"))
         if order_dt is None:
-            rejects.append(RejectRecord("orders", order_id, orig_lid, "invalid_order_date", _to_json(row)))
+            rejects.append(
+                RejectRecord("orders", order_id, orig_lid, "invalid_order_date", _to_json(row))
+            )
             continue
         if order_dt > as_of_date:
-            rejects.append(RejectRecord("orders", order_id, orig_lid, "future_order_date", _to_json(row)))
+            rejects.append(
+                RejectRecord("orders", order_id, orig_lid, "future_order_date", _to_json(row))
+            )
             continue
 
         end_dt = parse_date(row.get("contract_end_date"))
         if end_dt is None:
-            rejects.append(RejectRecord("orders", order_id, orig_lid, "invalid_contract_end_date", _to_json(row)))
+            rejects.append(
+                RejectRecord(
+                    "orders", order_id, orig_lid, "invalid_contract_end_date", _to_json(row)
+                )
+            )
             continue
         if end_dt < order_dt:
-            rejects.append(RejectRecord("orders", order_id, orig_lid, "contract_end_before_order_date", _to_json(row)))
+            rejects.append(
+                RejectRecord(
+                    "orders", order_id, orig_lid, "contract_end_before_order_date", _to_json(row)
+                )
+            )
             continue
 
         amount = clean_amount(row.get("amount"))
         if amount is None:
-            rejects.append(RejectRecord("orders", order_id, orig_lid, "invalid_amount", _to_json(row)))
+            rejects.append(
+                RejectRecord("orders", order_id, orig_lid, "invalid_amount", _to_json(row))
+            )
             continue
 
         resolved_lid = id_map.get(orig_lid, orig_lid)
         if resolved_lid not in valid_lead_ids:
-            rejects.append(RejectRecord("orders", order_id, orig_lid, "orphan_or_rejected_lead_id", _to_json(row)))
+            rejects.append(
+                RejectRecord(
+                    "orders", order_id, orig_lid, "orphan_or_rejected_lead_id", _to_json(row)
+                )
+            )
             continue
 
         cleaned.append(
@@ -381,34 +447,52 @@ def clean_and_remap_tickets(
         orig_lid = (row.get("lead_id") or "").strip()
 
         if not ticket_id:
-            rejects.append(RejectRecord("tickets", "", orig_lid, "missing_ticket_id", _to_json(row)))
+            rejects.append(
+                RejectRecord("tickets", "", orig_lid, "missing_ticket_id", _to_json(row))
+            )
             continue
         if ticket_id in seen_ids:
-            rejects.append(RejectRecord("tickets", ticket_id, orig_lid, "duplicate_ticket_id", _to_json(row)))
+            rejects.append(
+                RejectRecord("tickets", ticket_id, orig_lid, "duplicate_ticket_id", _to_json(row))
+            )
             continue
         seen_ids.add(ticket_id)
 
         opened_dt = parse_date(row.get("opened_date"))
         if opened_dt is None:
-            rejects.append(RejectRecord("tickets", ticket_id, orig_lid, "invalid_opened_date", _to_json(row)))
+            rejects.append(
+                RejectRecord("tickets", ticket_id, orig_lid, "invalid_opened_date", _to_json(row))
+            )
             continue
         if opened_dt > as_of_date:
-            rejects.append(RejectRecord("tickets", ticket_id, orig_lid, "future_opened_date", _to_json(row)))
+            rejects.append(
+                RejectRecord("tickets", ticket_id, orig_lid, "future_opened_date", _to_json(row))
+            )
             continue
 
         status = clean_ticket_status(row.get("status"))
         if status is None:
-            rejects.append(RejectRecord("tickets", ticket_id, orig_lid, "invalid_ticket_status", _to_json(row)))
+            rejects.append(
+                RejectRecord("tickets", ticket_id, orig_lid, "invalid_ticket_status", _to_json(row))
+            )
             continue
 
         severity = clean_ticket_severity(row.get("severity"))
         if severity is None:
-            rejects.append(RejectRecord("tickets", ticket_id, orig_lid, "invalid_ticket_severity", _to_json(row)))
+            rejects.append(
+                RejectRecord(
+                    "tickets", ticket_id, orig_lid, "invalid_ticket_severity", _to_json(row)
+                )
+            )
             continue
 
         resolved_lid = id_map.get(orig_lid, orig_lid)
         if resolved_lid not in valid_lead_ids:
-            rejects.append(RejectRecord("tickets", ticket_id, orig_lid, "orphan_or_rejected_lead_id", _to_json(row)))
+            rejects.append(
+                RejectRecord(
+                    "tickets", ticket_id, orig_lid, "orphan_or_rejected_lead_id", _to_json(row)
+                )
+            )
             continue
 
         cleaned.append(

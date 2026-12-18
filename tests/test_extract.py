@@ -1,15 +1,15 @@
 """Regression tests for CSV header validation and zero-lead batch protection (Fix A)."""
 
+import shutil
 from datetime import date
 from pathlib import Path
-import shutil
 
 import pytest
 
 from src.extract import (
+    RAW_FILES,
     EmptyLeadsBatchError,
     HeaderValidationError,
-    RAW_FILES,
     extract_all,
 )
 from src.pipeline import PROJECT_ROOT, run_pipeline
@@ -68,7 +68,9 @@ def test_renamed_orders_amount_header_fails_and_preserves_last_good_outputs(tmp_
 def test_duplicate_and_blank_headers_fail(tmp_path):
     raw_dir = _copy_raw(tmp_path / "raw")
     tickets_path = raw_dir / "tickets.csv"
-    tickets_path.write_text("ticket_id,lead_id,opened_date,status,severity,status\n", encoding="utf-8")
+    tickets_path.write_text(
+        "ticket_id,lead_id,opened_date,status,severity,status\n", encoding="utf-8"
+    )
     with pytest.raises(HeaderValidationError, match="duplicate header"):
         extract_all(raw_dir)
 
@@ -95,7 +97,9 @@ def test_reordered_headers_bom_and_extra_column_succeed(tmp_path):
 def test_zero_lead_batch_rejected_but_empty_child_table_allowed(tmp_path):
     raw_dir = _copy_raw(tmp_path / "raw")
     # Header-only child table is allowed
-    (raw_dir / "tickets.csv").write_text("ticket_id,lead_id,opened_date,status,severity\n", encoding="utf-8")
+    (raw_dir / "tickets.csv").write_text(
+        "ticket_id,lead_id,opened_date,status,severity\n", encoding="utf-8"
+    )
     data = extract_all(raw_dir)
     assert data["tickets"] == []
 
