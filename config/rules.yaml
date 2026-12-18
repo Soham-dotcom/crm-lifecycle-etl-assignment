@@ -1,0 +1,23 @@
+rule_version: "1.0.0"
+effective_date: "2026-11-16"
+
+scoring:
+  weights:
+    demo_request: 35
+    meeting: 30
+    call: 20
+    form_submit: 15
+    email_open: 5
+    web_visit: 3
+  recency_full_weight_days: 90
+  stale_weight_multiplier: 0.5
+
+thresholds:
+  sql_score: 60
+  mql_score: 25
+  enterprise_company_size: 500
+  enterprise_deal_amount: 50000
+  renewal_window_days: 60
+  renewal_critical_days: 15
+  onboarding_window_days: 30
+  recent_activity_days: 90
