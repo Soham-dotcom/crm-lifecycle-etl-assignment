@@ -660,3 +660,139 @@ def test_missing_or_empty_warehouse_during_recovery_preserves_evidence(tmp_path,
     assert res_restored["snapshot_status"] == "replayed_noop"
     assert _read_all_csv_bytes(out_dir) == nov17_csvs
     assert not manifest_path.exists() and not backup_dir.exists() and not staging_dir.exists()
+
+
+def test_cross_directory_recovery_and_legacy_manifest_support(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+
+    dir_a = tmp_path / "dir_a"
+    dir_b = tmp_path / "dir_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+
+    abs_out = (dir_a / "output").resolve()
+    abs_db = (abs_out / "warehouse.db").resolve()
+    cfg_nov17 = _write_rules(tmp_path, "rules_v11.yaml", rule_version="1.1.0", effective_date="2026-11-17", sql_score=70)
+
+    # 1. Publish Nov 16 baseline
+    run_pipeline(as_of_date=AS_OF, output_dir=abs_out, db_path=abs_db)
+
+    # 2. Launch worker in dir_a using RELATIVE output_dir and db_path, stop after 1st replacement
+    child_code = (
+        "import os, time, sys\n"
+        f"sys.path.insert(0, {str(PROJECT_ROOT)!r})\n"
+        "from datetime import date\n"
+        "from pathlib import Path\n"
+        "import src.load as load_mod\n"
+        "from src.pipeline import run_pipeline\n"
+        "real_replace = os.replace\n"
+        "count = {'n': 0}\n"
+        "def hook(src, dst):\n"
+        "    real_replace(src, dst)\n"
+        "    count['n'] += 1\n"
+        "    if count['n'] == 1:\n"
+        "        print('REPLACED_ONE_REL', flush=True)\n"
+        "        time.sleep(30)\n"
+        "load_mod._replace_file = hook\n"
+        f"run_pipeline(as_of_date=date(2026, 11, 17), config_path=Path({str(cfg_nov17)!r}), "
+        "output_dir=Path('output'), db_path=Path('output/warehouse.db'))\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", child_code],
+        cwd=str(dir_a),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        line = proc.stdout.readline().strip()
+        assert line == "REPLACED_ONE_REL", f"Unexpected child output: {line!r} stderr={proc.stderr.read()!r}"
+        proc.kill()
+        proc.wait(timeout=10)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+
+    # 3. Retry from dir_b against the same destination using absolute paths
+    monkeypatch.chdir(dir_b)
+    res_retry = run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=abs_out, db_path=abs_db)
+    assert res_retry["recovery_state"] == "rolled_back_uncommitted"
+    assert res_retry["snapshot_status"] == "published"
+    assert list(dir_b.iterdir()) == []
+    assert not (abs_out / MANIFEST_FILENAME).exists()
+    assert list(abs_out.glob(".staging_*")) == []
+    assert list(abs_out.glob(".backup_*")) == []
+
+    clean_out = tmp_path / "clean_nov17"
+    run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=clean_out, db_path=clean_out / "warehouse.db")
+    assert _read_all_csv_bytes(abs_out) == _read_all_csv_bytes(clean_out)
+
+    # Repeatable rerun & preserved Nov 16 snapshots
+    assert run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=abs_out, db_path=abs_db)["snapshot_status"] == "replayed_noop"
+    conn = sqlite3.connect(abs_db)
+    assert conn.execute("SELECT COUNT(*) FROM fact_lead_lifecycle_snapshots WHERE as_of_date='2026-11-16'").fetchone()[0] == 240
+    conn.close()
+
+    # 4. Committed cleanup retry started from dir_a with relative paths, finished from dir_b
+    monkeypatch.chdir(dir_a)
+    real_remove = load_mod._remove_path
+    monkeypatch.setattr(load_mod, "_remove_path", lambda _p: (_ for _ in ()).throw(OSError("cleanup interrupted")))
+    res_comm = run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=Path("output"), db_path=Path("output/warehouse.db"))
+    assert res_comm["cleanup_warning"] is not None
+    monkeypatch.setattr(load_mod, "_remove_path", real_remove)
+
+    monkeypatch.chdir(dir_b)
+    res_clean_b = run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=abs_out, db_path=abs_db)
+    assert res_clean_b["recovery_state"] == "cleaned_committed"
+    assert list(dir_b.iterdir()) == []
+    assert not (abs_out / MANIFEST_FILENAME).exists()
+
+    # 5. Legacy manifest with relative paths reconstructed safely from destination + run_id + known exports
+    legacy_run = "legacy12345"
+    leg_staging = abs_out / f".staging_{legacy_run}"
+    leg_backup = abs_out / f".backup_{legacy_run}"
+    (leg_backup / "queues").mkdir(parents=True)
+    leg_staging.mkdir(parents=True)
+    svc_file = abs_out / "queues" / "service.csv"
+    orig_svc_bytes = svc_file.read_bytes()
+    (leg_backup / "queues" / "service.csv").write_bytes(orig_svc_bytes)
+    svc_file.write_text("CORRUPTED_BY_LEGACY_RUN", encoding="utf-8")
+
+    legacy_manifest = {
+        "run_id": legacy_run,
+        "as_of_date": "2026-11-17",
+        "output_dir": str(abs_out),
+        "db_path": str(abs_db),
+        "staging_dir": f"output/.staging_{legacy_run}",
+        "backup_dir": f"output/.backup_{legacy_run}",
+        "targets": [
+            {
+                "live_path": "output/queues/service.csv",
+                "backup_rel": "queues\\service.csv",
+                "was_absent": False,
+            }
+        ],
+    }
+    (abs_out / MANIFEST_FILENAME).write_text(json.dumps(legacy_manifest), encoding="utf-8")
+
+    res_legacy = run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=abs_out, db_path=abs_db)
+    assert res_legacy["recovery_state"] == "rolled_back_uncommitted"
+    assert svc_file.read_bytes() == orig_svc_bytes
+    assert list(dir_b.iterdir()) == []
+
+    # 6. Ambiguous / outside-root legacy target stops with PublicationError and retains manifest
+    bad_legacy = {
+        "run_id": "badlegacy",
+        "as_of_date": "2026-11-17",
+        "output_dir": str(abs_out),
+        "db_path": str(abs_db),
+        "staging_dir": f"output/.staging_badlegacy",
+        "backup_dir": f"output/.backup_badlegacy",
+        "targets": [{"live_path": "../escape.csv", "backup_rel": None, "was_absent": True}],
+    }
+    (abs_out / MANIFEST_FILENAME).write_text(json.dumps(bad_legacy), encoding="utf-8")
+    with pytest.raises(load_mod.PublicationError):
+        run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=abs_out, db_path=abs_db)
+    assert (abs_out / MANIFEST_FILENAME).exists()

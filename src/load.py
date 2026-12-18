@@ -85,6 +85,9 @@ REJECT_COLUMNS = (
 
 LOCK_FILENAME = ".etl.lock"
 MANIFEST_FILENAME = ".publish_manifest.json"
+KNOWN_EXPORT_REL_PATHS = frozenset(
+    {f"queues/{fname}" for fname in TEAM_FILENAMES.values()} | {"rejects.csv"}
+)
 
 
 def _replace_file(src: Path, dst: Path) -> None:
@@ -146,8 +149,9 @@ def destination_lock(output_dir: Path) -> Iterator[Path]:
     file path is kept stable (not unlinked on exit) to prevent competing processes
     from locking different inodes simultaneously.
     """
-    output_dir.mkdir(parents=True, exist_ok=True)
-    lock_path = output_dir / LOCK_FILENAME
+    resolved_out = output_dir.resolve()
+    resolved_out.mkdir(parents=True, exist_ok=True)
+    lock_path = resolved_out / LOCK_FILENAME
     fh = lock_path.open("a+b")
     locked = False
     try:
@@ -267,29 +271,140 @@ def _cleanup_recovery_artifacts(manifest_path: Path, manifest: Dict[str, Any]) -
         _remove_path(manifest_path)
 
 
-def _validate_manifest_destination(manifest: Dict[str, Any], output_dir: Path, db_path: Path) -> Path:
-    """Ensure the manifest matches the current output_dir and db_path (guards against ambiguity)."""
+def _validate_manifest_destination(
+    manifest: Dict[str, Any], output_dir: Path, db_path: Path
+) -> Tuple[Dict[str, Any], Path]:
+    """Validate destination ownership and normalize manifest paths (including legacy manifests).
+
+    Never guesses relative paths from the caller's current working directory; legacy
+    relative paths are reconstructed strictly from the recorded absolute output_dir,
+    run_id, and known export filenames, ensuring every target stays inside output_dir.
+    """
+    resolved_out = output_dir.resolve()
+    resolved_db = db_path.resolve()
+    run_id = str(manifest.get("run_id", "")).strip()
+    if not run_id:
+        raise PublicationError("Invalid recovery manifest: missing run_id.")
+
     recorded_out = manifest.get("output_dir")
-    recorded_db = manifest.get("db_path")
-
-    if recorded_out is not None and Path(recorded_out).resolve() != output_dir.resolve():
-        raise PublicationError(
-            f"Ambiguous recovery manifest for run_id={manifest.get('run_id')}: "
-            f"recorded output_dir={recorded_out} does not match current output_dir={output_dir}. "
-            "Recovery material has been preserved."
-        )
-
-    if recorded_db is not None:
-        recorded_db_path = Path(recorded_db)
-        if recorded_db_path.resolve() != db_path.resolve():
+    if recorded_out is not None:
+        rec_out_path = Path(recorded_out)
+        if not rec_out_path.is_absolute() or rec_out_path.resolve() != resolved_out:
             raise PublicationError(
-                f"Ambiguous recovery manifest for run_id={manifest.get('run_id')}: "
-                f"recorded db_path={recorded_db_path} does not match current db_path={db_path}. "
+                f"Ambiguous recovery manifest for run_id={run_id}: "
+                f"recorded output_dir={recorded_out} does not match current output_dir={resolved_out}. "
+                "Recovery material has been preserved."
+            )
+
+    recorded_db = manifest.get("db_path")
+    if recorded_db is not None:
+        rec_db_path = Path(recorded_db)
+        if not rec_db_path.is_absolute() or rec_db_path.resolve() != resolved_db:
+            raise PublicationError(
+                f"Ambiguous recovery manifest for run_id={run_id}: "
+                f"recorded db_path={recorded_db} does not match current db_path={resolved_db}. "
                 "Retry with the recorded --db-path so commit status can be verified safely."
             )
-        return recorded_db_path
 
-    return db_path
+    def _resolve_work_subdir(raw_val: Any, expected_prefix: str) -> Path:
+        raw_str = str(raw_val or "").strip()
+        if not raw_str:
+            raise PublicationError(f"Recovery manifest for run_id={run_id} missing {expected_prefix} path.")
+        p = Path(raw_str)
+        if p.is_absolute():
+            norm = p.resolve()
+        else:
+            if recorded_out is None or ".." in p.parts or not p.name.startswith(expected_prefix):
+                raise PublicationError(
+                    f"Ambiguous relative {expected_prefix} path '{raw_str}' in manifest for run_id={run_id}; "
+                    "preserving recovery material."
+                )
+            norm = (resolved_out / p.name).resolve()
+        if not norm.is_relative_to(resolved_out) or norm == resolved_out:
+            raise PublicationError(
+                f"Recovery manifest path '{norm}' escapes output_dir '{resolved_out}' for run_id={run_id}."
+            )
+        return norm
+
+    norm_staging = _resolve_work_subdir(manifest.get("staging_dir"), ".staging_")
+    norm_backup = _resolve_work_subdir(manifest.get("backup_dir"), ".backup_")
+
+    norm_targets: List[Dict[str, Any]] = []
+    for entry in manifest.get("targets", []):
+        was_absent = bool(entry.get("was_absent", False))
+        raw_backup_rel = entry.get("backup_rel")
+        norm_rel: Optional[str] = None
+        if raw_backup_rel is not None:
+            rel_posix = str(raw_backup_rel).replace("\\", "/").strip("/")
+            if rel_posix not in KNOWN_EXPORT_REL_PATHS:
+                raise PublicationError(
+                    f"Invalid backup_rel '{raw_backup_rel}' in manifest for run_id={run_id}."
+                )
+            candidate_backup = (norm_backup / rel_posix).resolve()
+            if not candidate_backup.is_relative_to(norm_backup):
+                raise PublicationError(f"Backup path escapes backup root for run_id={run_id}.")
+            norm_rel = rel_posix
+
+        raw_live_str = str(entry.get("live_path", "")).strip()
+        raw_live = Path(raw_live_str)
+        if not raw_live_str:
+            raise PublicationError(f"Empty live_path in recovery manifest for run_id={run_id}.")
+
+        if raw_live.is_absolute():
+            norm_live = raw_live.resolve()
+            if not norm_live.is_relative_to(resolved_out):
+                raise PublicationError(
+                    f"Target live_path '{norm_live}' escapes output_dir '{resolved_out}' for run_id={run_id}."
+                )
+            live_rel = norm_live.relative_to(resolved_out).as_posix()
+            if live_rel not in KNOWN_EXPORT_REL_PATHS:
+                raise PublicationError(
+                    f"Unexpected target '{live_rel}' in recovery manifest for run_id={run_id}."
+                )
+        else:
+            live_posix = raw_live_str.replace("\\", "/")
+            if recorded_out is None or ".." in Path(live_posix).parts:
+                raise PublicationError(
+                    f"Ambiguous legacy target '{raw_live_str}' in manifest for run_id={run_id}; "
+                    "preserving recovery material."
+                )
+            matches = [
+                known
+                for known in KNOWN_EXPORT_REL_PATHS
+                if live_posix == known or live_posix.endswith("/" + known)
+            ]
+            if len(matches) != 1:
+                raise PublicationError(
+                    f"Cannot uniquely reconstruct legacy target '{raw_live_str}' for run_id={run_id}."
+                )
+            matched_rel = matches[0]
+            if norm_rel is not None and norm_rel != matched_rel:
+                raise PublicationError(
+                    f"Mismatched live_path '{raw_live_str}' and backup_rel '{norm_rel}' for run_id={run_id}."
+                )
+            norm_live = (resolved_out / matched_rel).resolve()
+
+        if not was_absent and norm_rel is None:
+            raise PublicationError(f"Missing backup_rel for existing target '{norm_live}' in run_id={run_id}.")
+
+        norm_targets.append(
+            {
+                "live_path": str(norm_live),
+                "backup_rel": norm_rel,
+                "was_absent": was_absent,
+            }
+        )
+
+    normalized_manifest = {
+        **manifest,
+        "run_id": run_id,
+        "output_dir": str(resolved_out),
+        "db_path": str(resolved_db),
+        "staging_dir": str(norm_staging),
+        "backup_dir": str(norm_backup),
+        "targets": norm_targets,
+    }
+    return normalized_manifest, resolved_db
 
 
 def recover_unfinished_publication(output_dir: Path, db_path: Path) -> str:
@@ -299,19 +414,21 @@ def recover_unfinished_publication(output_dir: Path, db_path: Path) -> str:
     Raises PublicationError and preserves recovery material if destination is ambiguous
     or commit outcome cannot be verified.
     """
-    manifest_path = output_dir / MANIFEST_FILENAME
+    resolved_out = output_dir.resolve()
+    resolved_db = db_path.resolve()
+    manifest_path = resolved_out / MANIFEST_FILENAME
     if not manifest_path.exists():
         return "clean"
 
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        run_id = str(manifest["run_id"])
+        raw_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        run_id = str(raw_manifest["run_id"])
     except Exception as exc:
         raise PublicationError(
             f"Unreadable recovery manifest at {manifest_path}; preserving evidence for operator inspection."
         ) from exc
 
-    target_db = _validate_manifest_destination(manifest, output_dir, db_path)
+    manifest, target_db = _validate_manifest_destination(raw_manifest, resolved_out, resolved_db)
     commit_state = _verify_run_commit_state(target_db, run_id)
 
     if commit_state == "unverifiable":
@@ -447,7 +564,9 @@ def publish_run(
     Pre-commit publication and post-commit cleanup are strictly isolated:
     once SQLite commits run_id, published CSVs are never rolled back.
     """
-    schema_sql = schema_path.read_text(encoding="utf-8")
+    output_dir = output_dir.resolve()
+    db_path = db_path.resolve()
+    schema_sql = schema_path.resolve().read_text(encoding="utf-8")
 
     with destination_lock(output_dir):
         recovery_state = recover_unfinished_publication(output_dir, db_path)
@@ -708,16 +827,17 @@ def publish_run(
             backup_dir.mkdir(parents=True, exist_ok=True)
             manifest_targets: List[Dict[str, Any]] = []
             for staged_path, rel_path in file_pairs:
-                live_path = output_dir / rel_path
+                live_path = (output_dir / rel_path).resolve()
                 live_path.parent.mkdir(parents=True, exist_ok=True)
+                rel_posix = rel_path.as_posix()
                 if live_path.exists():
-                    backup_dest = backup_dir / rel_path
+                    backup_dest = (backup_dir / rel_path).resolve()
                     backup_dest.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(live_path, backup_dest)
                     manifest_targets.append(
                         {
                             "live_path": str(live_path),
-                            "backup_rel": str(rel_path),
+                            "backup_rel": rel_posix,
                             "was_absent": False,
                         }
                     )
