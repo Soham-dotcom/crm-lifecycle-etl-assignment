@@ -1,10 +1,10 @@
-"""Deterministic 12-stage lifecycle classification and team routing engine."""
+"""Deterministic 12-stage lifecycle classification, team routing, and next-action engine."""
 
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import date
-from typing import Any, Dict, List, Tuple
+from datetime import date, timedelta
+from typing import Any, Dict, List, Optional, Tuple
 
 from src.config import RulesConfig
 
@@ -81,11 +81,14 @@ def route_leads(
     scores: Dict[str, float],
     as_of_date: date,
     rules: RulesConfig,
+    score_breakdowns: Optional[Dict[str, str]] = None,
 ) -> List[Dict[str, Any]]:
     """Classify and route each clean surviving lead to exactly one stage and team.
 
     Each child table is aggregated independently by lead_id before combining so
     multiple tickets or activities can never multiply order lifetime value.
+    Queue-only enrichments (recommended_action, action_due_date, score_breakdown)
+    are derived from the winning decision without altering warehouse snapshot schema.
     """
     acts_by_lead: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for a in activities:
@@ -104,6 +107,7 @@ def route_leads(
         tickets_by_lead[t["lead_id"]].append(t)
 
     t = rules.thresholds
+    breakdowns = score_breakdowns or {}
     decisions: List[Dict[str, Any]] = []
 
     for lead in sorted(leads, key=lambda r: r["lead_id"]):
@@ -113,6 +117,7 @@ def route_leads(
         lead_opps = opps_by_lead.get(lid, [])
         lead_acts = acts_by_lead.get(lid, [])
         score = float(scores.get(lid, 0.0))
+        breakdown = breakdowns.get(lid, "none")
 
         # 1. Customer facts (independent of team assignment)
         is_customer = len(lead_orders) > 0
@@ -179,8 +184,10 @@ def route_leads(
                     f"{desc} needs resolution before the {latest_contract_end} renewal "
                     f"({days_to_expiry}d left, {_fmt_money(lifetime_value)} LTV)."
                 )
+                recommended_action = f"Resolve ticket {top_tk['ticket_id']} before the {latest_contract_end} renewal."
             else:
                 reason = f"{desc} requires Service resolution before outreach ({_fmt_money(lifetime_value)} LTV)."
+                recommended_action = f"Resolve ticket {top_tk['ticket_id']} before resuming outreach."
 
         elif is_customer and days_to_expiry is not None and days_to_expiry < 0:
             stage = "Customer – Lapsed"
@@ -190,6 +197,7 @@ def route_leads(
                 f"Contract expired on {latest_contract_end} ({abs(days_to_expiry)}d ago); "
                 f"{_fmt_money(lifetime_value)} LTV eligible for win-back."
             )
+            recommended_action = "Review the expired contract and prepare a win-back call."
 
         elif is_customer and in_renewal_window and days_to_expiry is not None:
             stage = "Customer – Renewal Window"
@@ -199,6 +207,7 @@ def route_leads(
                 f"Contract expires on {latest_contract_end} ({days_to_expiry}d remaining); "
                 f"{_fmt_money(lifetime_value)} LTV in {t.renewal_window_days}-day renewal window."
             )
+            recommended_action = f"Contact the customer about the {latest_contract_end} contract expiry."
 
         elif (
             is_customer
@@ -213,6 +222,7 @@ def route_leads(
                 f"Recent purchase on {latest_order_date} ({days_since_order}d ago, "
                 f"{_fmt_money(lifetime_value)} LTV); active {t.onboarding_window_days}-day onboarding window."
             )
+            recommended_action = f"Arrange the setup session for the {latest_order_date} purchase."
 
         elif is_customer:
             stage = "Customer – Active"
@@ -222,6 +232,7 @@ def route_leads(
                 f"Healthy active customer ({_fmt_money(lifetime_value)} LTV); "
                 f"contract runs until {latest_contract_end}."
             )
+            recommended_action = "Schedule an account health review."
 
         elif lead["lead_status"] == "Disqualified" and not open_opps:
             stage = "Disqualified"
@@ -229,6 +240,7 @@ def route_leads(
             priority = "Low"
             is_suppressed = 1
             reason = "Lead marked Disqualified with no open opportunity; suppressed from outreach."
+            recommended_action = "Do not contact"
 
         elif open_opps:
             top_opp = open_opps[0]
@@ -238,6 +250,9 @@ def route_leads(
             reason = (
                 f"Open opportunity {top_opp['opp_id']} in {top_opp['stage']} "
                 f"({_fmt_money(top_opp['amount'])}, close {top_opp['close_date']}); {tier_note}."
+            )
+            recommended_action = (
+                f"Follow up on open deal {top_opp['opp_id']} ({top_opp['stage']}) and confirm the next milestone."
             )
 
         elif is_recent and (lead["lead_status"] == "Qualified" or score >= t.sql_score):
@@ -250,6 +265,7 @@ def route_leads(
             if score >= t.sql_score:
                 qualifiers.append(f"score={score:g} >= {t.sql_score:g}")
             reason = f"Recent prospect qualified via {' and '.join(qualifiers)}; {tier_note}."
+            recommended_action = "Arrange a qualification call."
 
         elif lead["lead_status"] == "Lost" or closed_lost_opps:
             stage = "Closed Lost"
@@ -260,6 +276,7 @@ def route_leads(
                 reason = f"Closed Lost opportunity ({opp_ids}) with no active deal; queued for reactivation."
             else:
                 reason = "Lead marked Lost with no open opportunity; queued for reactivation."
+            recommended_action = "Review the loss reason before considering re-engagement."
 
         elif not is_recent:
             stage = "Dormant"
@@ -269,6 +286,7 @@ def route_leads(
                 f"No creation or valid activity within the last {t.recent_activity_days} days "
                 f"(created {lead['created_date']}, score={score:g}); queued for reactivation."
             )
+            recommended_action = "Review eligibility for reactivation."
 
         elif score >= t.mql_score:
             stage = "Marketing-qualified lead (MQL)"
@@ -278,6 +296,7 @@ def route_leads(
                 f"Engagement score {score:g} meets MQL threshold "
                 f"({t.mql_score:g} <= score < {t.sql_score:g}); queued for marketing nurture."
             )
+            recommended_action = "Select relevant follow-up material."
 
         else:
             stage = "Subscriber"
@@ -287,6 +306,13 @@ def route_leads(
                 f"Early-stage prospect (score={score:g} < {t.mql_score:g}, created {lead['created_date']}); "
                 f"queued for introductory nurture."
             )
+            recommended_action = "Prepare an introductory nurture message."
+
+        if is_suppressed:
+            action_due_date = ""
+        else:
+            offset_days = rules.action_due_offsets_days[priority]
+            action_due_date = (as_of_date + timedelta(days=offset_days)).isoformat()
 
         decisions.append(
             {
@@ -300,10 +326,13 @@ def route_leads(
                 "days_to_expiry": days_to_expiry,
                 "in_renewal_window": 1 if in_renewal_window else 0,
                 "lead_score": score,
+                "score_breakdown": breakdown,
                 "lifecycle_stage": stage,
                 "assigned_team": team,
                 "priority": priority,
                 "routing_reason": reason,
+                "recommended_action": recommended_action,
+                "action_due_date": action_due_date,
                 "is_suppressed": is_suppressed,
             }
         )
