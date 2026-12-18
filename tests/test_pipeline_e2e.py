@@ -285,12 +285,9 @@ def test_fix_d_failure_injection_rollback_lock_and_restart_recovery(tmp_path, mo
     assert _read_all_csv_bytes(out_dir) == nov16_csvs
     monkeypatch.setattr(load_mod, "_commit_connection", lambda c: c.commit())
 
-    # 5. Competing writer lock raises ConcurrentWriterError
+    # 5. Leftover .etl.lock file with no live writer does NOT block retries
     lock_file = out_dir / LOCK_FILENAME
     lock_file.write_text('{"pid": 99999}', encoding="utf-8")
-    with pytest.raises(ConcurrentWriterError):
-        run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=out_dir, db_path=db_path)
-    lock_file.unlink()
 
     # 6. Restart recovery from an unfinished uncommitted manifest restores overwritten file before retrying
     backup_dir = out_dir / ".backup_crashed"
@@ -302,13 +299,15 @@ def test_fix_d_failure_injection_rollback_lock_and_restart_recovery(tmp_path, mo
     manifest = {
         "run_id": "uncommitted_run_xyz",
         "as_of_date": "2026-11-17",
+        "output_dir": str(out_dir.resolve()),
+        "db_path": str(db_path.resolve()),
         "staging_dir": str(out_dir / ".staging_crashed"),
         "backup_dir": str(backup_dir),
         "targets": [{"live_path": str(svc_live), "backup_rel": "queues/service.csv", "was_absent": False}],
     }
     (out_dir / MANIFEST_FILENAME).write_text(json.dumps(manifest), encoding="utf-8")
 
-    # Recovery runs automatically on restart, then Nov 17 publishes cleanly
+    # Recovery runs automatically on restart even with leftover .etl.lock, then Nov 17 publishes cleanly
     res_recovered = run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=out_dir, db_path=db_path)
     assert res_recovered["recovery_state"] == "rolled_back_uncommitted"
     assert res_recovered["snapshot_status"] == "published"
@@ -318,6 +317,188 @@ def test_fix_d_failure_injection_rollback_lock_and_restart_recovery(tmp_path, mo
     clean_out = tmp_path / "clean_nov17"
     run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=clean_out, db_path=clean_out / "warehouse.db")
     assert _read_all_csv_bytes(out_dir) == _read_all_csv_bytes(clean_out)
+
+
+def test_abrupt_process_kill_recovers_and_live_lock_blocks_competing_writer(tmp_path):
+    import subprocess
+    import sys
+
+    out_dir = tmp_path / "output"
+    db_path = out_dir / "warehouse.db"
+    cfg_nov17 = _write_rules(tmp_path, "rules_v11.yaml", rule_version="1.1.0", effective_date="2026-11-17", sql_score=70)
+
+    # Publish Nov 16 baseline
+    run_pipeline(as_of_date=AS_OF, output_dir=out_dir, db_path=db_path)
+    conn = sqlite3.connect(db_path)
+    nov16_snaps_before = conn.execute(
+        "SELECT * FROM fact_lead_lifecycle_snapshots WHERE as_of_date='2026-11-16' ORDER BY lead_id"
+    ).fetchall()
+    conn.close()
+
+    # 1. Spawn a real child process for Nov 17 that signals right after 1st CSV replacement, then kill it abruptly
+    child_code = (
+        "import os, time, sys\n"
+        "from datetime import date\n"
+        "from pathlib import Path\n"
+        "import src.load as load_mod\n"
+        "from src.pipeline import run_pipeline\n"
+        "real_replace = os.replace\n"
+        "count = {'n': 0}\n"
+        "def hook(src, dst):\n"
+        "    real_replace(src, dst)\n"
+        "    count['n'] += 1\n"
+        "    if count['n'] == 1:\n"
+        "        print('REPLACED_ONE', flush=True)\n"
+        "        time.sleep(30)\n"
+        "load_mod._replace_file = hook\n"
+        f"run_pipeline(as_of_date=date(2026, 11, 17), config_path=Path({str(cfg_nov17)!r}), "
+        f"output_dir=Path({str(out_dir)!r}), db_path=Path({str(db_path)!r}))\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", child_code],
+        cwd=str(PROJECT_ROOT),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        line = proc.stdout.readline().strip()
+        assert line == "REPLACED_ONE", f"Unexpected child output: {line!r} stderr={proc.stderr.read()!r}"
+        proc.kill()
+        proc.wait(timeout=10)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+
+    # Interrupted run left lock + manifest behind and has NO SUCCESS row for 2026-11-17
+    assert (out_dir / LOCK_FILENAME).exists()
+    assert (out_dir / MANIFEST_FILENAME).exists()
+    conn = sqlite3.connect(db_path)
+    assert conn.execute("SELECT COUNT(*) FROM etl_runs WHERE as_of_date='2026-11-17'").fetchone()[0] == 0
+    conn.close()
+
+    # Retry WITHOUT manually removing .etl.lock -> recovers and publishes cleanly
+    res_retry = run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=out_dir, db_path=db_path)
+    assert res_retry["recovery_state"] == "rolled_back_uncommitted"
+    assert res_retry["snapshot_status"] == "published"
+
+    clean_out = tmp_path / "clean_nov17"
+    run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=clean_out, db_path=clean_out / "warehouse.db")
+    assert _read_all_csv_bytes(out_dir) == _read_all_csv_bytes(clean_out)
+
+    # Nov 16 snapshots survive and next Nov 17 rerun is repeatable
+    conn = sqlite3.connect(db_path)
+    nov16_snaps_after = conn.execute(
+        "SELECT * FROM fact_lead_lifecycle_snapshots WHERE as_of_date='2026-11-16' ORDER BY lead_id"
+    ).fetchall()
+    conn.close()
+    assert nov16_snaps_after == nov16_snaps_before
+    res_repeat = run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=out_dir, db_path=db_path)
+    assert res_repeat["snapshot_status"] == "replayed_noop"
+
+    # 2. Genuine live lock held by another process blocks competing writer without modifying outputs
+    nov17_csvs = _read_all_csv_bytes(out_dir)
+    holder_code = (
+        "import time\n"
+        "from pathlib import Path\n"
+        "from src.load import destination_lock\n"
+        f"with destination_lock(Path({str(out_dir)!r})):\n"
+        "    print('LOCK_HELD', flush=True)\n"
+        "    time.sleep(30)\n"
+    )
+    holder = subprocess.Popen(
+        [sys.executable, "-c", holder_code],
+        cwd=str(PROJECT_ROOT),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert holder.stdout.readline().strip() == "LOCK_HELD"
+        with pytest.raises(ConcurrentWriterError):
+            run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=out_dir, db_path=db_path)
+        assert _read_all_csv_bytes(out_dir) == nov17_csvs
+    finally:
+        holder.kill()
+        holder.wait(timeout=10)
+
+
+def test_post_commit_cleanup_failure_keeps_committed_outputs_and_resumes(tmp_path, monkeypatch):
+    out_dir = tmp_path / "output"
+    db_path = out_dir / "warehouse.db"
+    cfg_nov17 = _write_rules(tmp_path, "rules_v11.yaml", rule_version="1.1.0", effective_date="2026-11-17", sql_score=70)
+
+    # Publish Nov 16 baseline
+    run_pipeline(as_of_date=AS_OF, output_dir=out_dir, db_path=db_path)
+
+    # Inject a cleanup error partway through cleanup (staging succeeds, backup fails) AFTER Nov 17 commits
+    real_remove = load_mod._remove_path
+    calls = {"n": 0}
+
+    def fail_second_cleanup(path):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError("Simulated transient cleanup error after commit")
+        real_remove(path)
+
+    monkeypatch.setattr(load_mod, "_remove_path", fail_second_cleanup)
+    res_nov17 = run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=out_dir, db_path=db_path)
+
+    # Committed Nov 17 run MUST succeed with warning and MUST NOT roll back CSVs to Nov 16
+    assert res_nov17["snapshot_status"] == "published"
+    assert res_nov17["cleanup_warning"] is not None
+    assert (out_dir / MANIFEST_FILENAME).exists()
+
+    clean_out = tmp_path / "clean_nov17"
+    monkeypatch.setattr(load_mod, "_remove_path", real_remove)
+    run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=clean_out, db_path=clean_out / "warehouse.db")
+    assert _read_all_csv_bytes(out_dir) == _read_all_csv_bytes(clean_out)
+
+    # Next invocation resumes cleanup for the committed manifest without touching outputs
+    res_resume = run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=out_dir, db_path=db_path)
+    assert res_resume["recovery_state"] == "cleaned_committed"
+    assert res_resume["snapshot_status"] == "replayed_noop"
+    assert not (out_dir / MANIFEST_FILENAME).exists()
+
+    # Ambiguous destination manifest and unverifiable commit state both block safely and preserve manifest
+    (out_dir / MANIFEST_FILENAME).write_text(
+        json.dumps(
+            {
+                "run_id": "ambiguous_run",
+                "as_of_date": "2026-11-17",
+                "output_dir": str(out_dir.resolve()),
+                "db_path": str((tmp_path / "other.db").resolve()),
+                "staging_dir": str(out_dir / ".staging_amb"),
+                "backup_dir": str(out_dir / ".backup_amb"),
+                "targets": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(load_mod.PublicationError, match="Ambiguous recovery manifest"):
+        run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=out_dir, db_path=db_path)
+    assert (out_dir / MANIFEST_FILENAME).exists()
+
+    # Unverifiable commit state blocks writes and preserves manifest
+    (out_dir / MANIFEST_FILENAME).write_text(
+        json.dumps(
+            {
+                "run_id": "unverifiable_run",
+                "as_of_date": "2026-11-17",
+                "output_dir": str(out_dir.resolve()),
+                "db_path": str(db_path.resolve()),
+                "staging_dir": str(out_dir / ".staging_unv"),
+                "backup_dir": str(out_dir / ".backup_unv"),
+                "targets": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(load_mod, "_verify_run_commit_state", lambda _db, _rid: "unverifiable")
+    with pytest.raises(load_mod.PublicationError, match="unverifiable_run"):
+        run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=out_dir, db_path=db_path)
+    assert (out_dir / MANIFEST_FILENAME).exists()
 
 
 def test_verify_cli_module_passes_on_supplied_dataset():

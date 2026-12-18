@@ -1,4 +1,4 @@
-"""Transactional SQLite warehouse publisher, writer guard, manifest recovery, and CSV exporters."""
+"""Transactional SQLite warehouse publisher, OS-level writer lock, commit-safe recovery, and CSV exporters."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import logging
 import os
 import shutil
 import sqlite3
+import sys
 import uuid
 from collections import defaultdict
 from contextlib import contextmanager
@@ -17,6 +18,11 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from src.dedupe import RejectRecord
 from src.routing import ALL_TEAMS, PRIORITY_ORDER, TEAM_FILENAMES
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
 
 logger = logging.getLogger(__name__)
 
@@ -30,11 +36,11 @@ class HistoricalReplayError(RuntimeError):
 
 
 class ConcurrentWriterError(RuntimeError):
-    """Raised when another writer currently holds the destination lock."""
+    """Raised when another live writer currently holds the OS destination lock."""
 
 
 class PublicationError(RuntimeError):
-    """Raised when staged validation, file publication, or recovery fails."""
+    """Raised when staged validation, file publication, or recovery fails or cannot be verified."""
 
 
 QUEUE_COLUMNS = (
@@ -91,6 +97,14 @@ def _commit_connection(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
+def _remove_path(path: Path) -> None:
+    """Indirection point for resumable cleanup (monkeypatch-friendly for cleanup failure tests)."""
+    if path.is_dir():
+        shutil.rmtree(path)
+    else:
+        path.unlink(missing_ok=True)
+
+
 def _snapshot_key(row: Dict[str, Any]) -> Tuple[Any, ...]:
     return (
         row["lead_id"],
@@ -125,42 +139,68 @@ def _write_json_atomic(path: Path, payload: Dict[str, Any]) -> None:
 
 @contextmanager
 def destination_lock(output_dir: Path) -> Iterator[Path]:
-    """Serialize writers sharing the same output directory using an exclusive lock file."""
+    """Serialize writers sharing output_dir using a non-blocking OS-level handle lock.
+
+    A leftover lock file on disk never blocks recovery or retries once the previous
+    process exits, because the OS automatically releases the handle lock. The lock
+    file path is kept stable (not unlinked on exit) to prevent competing processes
+    from locking different inodes simultaneously.
+    """
     output_dir.mkdir(parents=True, exist_ok=True)
     lock_path = output_dir / LOCK_FILENAME
+    fh = lock_path.open("a+b")
+    locked = False
     try:
-        fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_RDWR)
-    except FileExistsError as exc:
-        raise ConcurrentWriterError(
-            f"Destination {output_dir} is locked by another writer ({lock_path})."
-        ) from exc
+        # Ensure at least 1 byte exists for Windows byte-range locking on offset 0
+        fh.seek(0, os.SEEK_END)
+        if fh.tell() == 0:
+            fh.write(b"\n")
+            fh.flush()
+        fh.seek(0)
 
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(
-                json.dumps(
-                    {"pid": os.getpid(), "acquired_at": datetime.now(timezone.utc).isoformat()}
-                )
-            )
+        try:
+            if sys.platform == "win32":
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except OSError as exc:
+            raise ConcurrentWriterError(
+                f"Destination {output_dir} is currently locked by another live writer ({lock_path})."
+            ) from exc
+
         yield lock_path
     finally:
-        try:
-            lock_path.unlink(missing_ok=True)
-        except OSError:
-            logger.warning("Failed to remove writer lock %s", lock_path)
+        if locked:
+            try:
+                fh.seek(0)
+                if sys.platform == "win32":
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                logger.warning("Failed to explicitly unlock %s; closing handle.", lock_path)
+        fh.close()
 
 
-def _is_run_committed(db_path: Path, run_id: str) -> bool:
-    """Check whether a given run_id was committed with status='SUCCESS' in etl_runs."""
+def _verify_run_commit_state(db_path: Path, run_id: str) -> str:
+    """Verify durable commit outcome for run_id using a fresh SQLite connection.
+
+    Returns:
+      - 'committed'    : run_id is durably recorded with status='SUCCESS' in etl_runs
+      - 'uncommitted'  : database is readable and run_id is not recorded as SUCCESS
+      - 'unverifiable' : database cannot be opened or queried safely
+    """
     if not db_path.exists():
-        return False
-    conn = sqlite3.connect(db_path)
+        return "uncommitted"
+    conn: Optional[sqlite3.Connection] = None
     try:
+        conn = sqlite3.connect(db_path)
         table_exists = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='etl_runs'"
         ).fetchone()
         if not table_exists:
-            return False
+            return "uncommitted"
         rows = conn.execute("SELECT counts_json FROM etl_runs WHERE status = 'SUCCESS'").fetchall()
         for (counts_json,) in rows:
             try:
@@ -168,14 +208,18 @@ def _is_run_committed(db_path: Path, run_id: str) -> bool:
             except (TypeError, ValueError):
                 continue
             if data.get("run_id") == run_id:
-                return True
-        return False
+                return "committed"
+        return "uncommitted"
+    except sqlite3.Error as exc:
+        logger.error("Unable to verify commit state for run_id=%s in %s: %s", run_id, db_path, exc)
+        return "unverifiable"
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 def _restore_from_manifest(manifest: Dict[str, Any]) -> None:
-    """Restore backed-up live files and delete files newly created by a failed run."""
+    """Restore backed-up live files and remove only files newly introduced by a failed run."""
     backup_dir = Path(manifest["backup_dir"])
     for entry in manifest["targets"]:
         live_path = Path(entry["live_path"])
@@ -194,29 +238,71 @@ def _restore_from_manifest(manifest: Dict[str, Any]) -> None:
 
 
 def _cleanup_recovery_artifacts(manifest_path: Path, manifest: Dict[str, Any]) -> None:
+    """Idempotently remove staging, backup, and manifest artifacts (safe to resume)."""
     staging_dir = Path(manifest["staging_dir"])
     backup_dir = Path(manifest["backup_dir"])
     if staging_dir.exists():
-        shutil.rmtree(staging_dir)
+        _remove_path(staging_dir)
     if backup_dir.exists():
-        shutil.rmtree(backup_dir)
-    manifest_path.unlink(missing_ok=True)
+        _remove_path(backup_dir)
+    if manifest_path.exists():
+        _remove_path(manifest_path)
+
+
+def _validate_manifest_destination(manifest: Dict[str, Any], output_dir: Path, db_path: Path) -> Path:
+    """Ensure the manifest matches the current output_dir and db_path (guards against ambiguity)."""
+    recorded_out = manifest.get("output_dir")
+    recorded_db = manifest.get("db_path")
+
+    if recorded_out is not None and Path(recorded_out).resolve() != output_dir.resolve():
+        raise PublicationError(
+            f"Ambiguous recovery manifest for run_id={manifest.get('run_id')}: "
+            f"recorded output_dir={recorded_out} does not match current output_dir={output_dir}. "
+            "Recovery material has been preserved."
+        )
+
+    if recorded_db is not None:
+        recorded_db_path = Path(recorded_db)
+        if recorded_db_path.resolve() != db_path.resolve():
+            raise PublicationError(
+                f"Ambiguous recovery manifest for run_id={manifest.get('run_id')}: "
+                f"recorded db_path={recorded_db_path} does not match current db_path={db_path}. "
+                "Retry with the recorded --db-path so commit status can be verified safely."
+            )
+        return recorded_db_path
+
+    return db_path
 
 
 def recover_unfinished_publication(output_dir: Path, db_path: Path) -> str:
     """Inspect and resolve an unfinished publication manifest under the writer guard.
 
     Returns 'clean', 'cleaned_committed', or 'rolled_back_uncommitted'.
-    Preserves recovery material if restoration itself fails.
+    Raises PublicationError and preserves recovery material if destination is ambiguous
+    or commit outcome cannot be verified.
     """
     manifest_path = output_dir / MANIFEST_FILENAME
     if not manifest_path.exists():
         return "clean"
 
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    run_id = manifest["run_id"]
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        run_id = str(manifest["run_id"])
+    except Exception as exc:
+        raise PublicationError(
+            f"Unreadable recovery manifest at {manifest_path}; preserving evidence for operator inspection."
+        ) from exc
 
-    if _is_run_committed(db_path, run_id):
+    target_db = _validate_manifest_destination(manifest, output_dir, db_path)
+    commit_state = _verify_run_commit_state(target_db, run_id)
+
+    if commit_state == "unverifiable":
+        raise PublicationError(
+            f"Cannot verify durable commit state for run_id={run_id} in {target_db}. "
+            "Published files and recovery manifest have been preserved; inspect the database before retrying."
+        )
+
+    if commit_state == "committed":
         logger.info("Found committed manifest for run_id=%s; finishing cleanup.", run_id)
         _cleanup_recovery_artifacts(manifest_path, manifest)
         return "cleaned_committed"
@@ -337,7 +423,11 @@ def publish_run(
     rejects: List[RejectRecord],
     counts_summary: Dict[str, Any],
 ) -> Dict[str, Any]:
-    """Publish warehouse tables and CSV exports consistently under a destination writer guard."""
+    """Publish warehouse tables and CSV exports consistently under an OS writer lock.
+
+    Pre-commit publication and post-commit cleanup are strictly isolated:
+    once SQLite commits run_id, published CSVs are never rolled back.
+    """
     schema_sql = schema_path.read_text(encoding="utf-8")
 
     with destination_lock(output_dir):
@@ -360,6 +450,12 @@ def publish_run(
 
         conn = sqlite3.connect(db_path, isolation_level=None)
         in_tx = False
+        snapshot_status = "published"
+        team_counts: Dict[str, int] = {}
+        commit_confirmed = False
+        cleanup_warning: Optional[str] = None
+
+        # Phase 1: Pre-commit staging, SQLite write, live CSV replacement, and SQLite commit
         try:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA foreign_keys = ON;")
@@ -385,7 +481,7 @@ def publish_run(
 
             incoming_keys = sorted(_snapshot_key(d) for d in decisions)
 
-            # Fix C: Guard historical replays before touching live tables or exports
+            # Guard historical replays before touching live tables or exports
             if latest_date is not None and as_of_date < latest_date:
                 if not existing_rows:
                     raise HistoricalReplayError(
@@ -411,6 +507,7 @@ def publish_run(
                     "snapshot_status": "historical_replay_noop",
                     "recovery_state": recovery_state,
                     "live_updated": False,
+                    "cleanup_warning": None,
                     "queue_counts": {},
                     "exported_rejects": 0,
                 }
@@ -617,6 +714,8 @@ def publish_run(
             manifest = {
                 "run_id": run_id,
                 "as_of_date": as_of_date,
+                "output_dir": str(output_dir.resolve()),
+                "db_path": str(db_path.resolve()),
                 "staging_dir": str(staging_dir),
                 "backup_dir": str(backup_dir),
                 "targets": manifest_targets,
@@ -629,60 +728,93 @@ def publish_run(
 
             _commit_connection(conn)
             in_tx = False
+            commit_confirmed = True
 
-            # Clean up manifest, backups, and staging after successful commit
-            _cleanup_recovery_artifacts(manifest_path, manifest)
-
-            for team in ALL_TEAMS:
-                logger.info(
-                    "Exported queue %-30s -> %-34s (%d rows)",
-                    team,
-                    TEAM_FILENAMES[team],
-                    team_counts[team],
-                )
-            logger.info("Exported rejects -> %s (%d rows)", output_dir / "rejects.csv", len(rejects))
-            logger.info(
-                "Published run_id=%s to %s (leads=%d, activities=%d, opps=%d, orders=%d, tickets=%d, rejects=%d, snapshot=%s)",
-                run_id,
-                db_path,
-                len(leads),
-                len(activities),
-                len(opportunities),
-                len(orders),
-                len(tickets),
-                len(rejects),
-                snapshot_status,
-            )
-
-            return {
-                "run_id": run_id,
-                "snapshot_status": snapshot_status,
-                "recovery_state": recovery_state,
-                "live_updated": True,
-                "queue_counts": team_counts,
-                "exported_rejects": len(rejects),
-            }
-
-        except Exception:
+        except Exception as exc:
             if in_tx:
                 try:
                     conn.execute("ROLLBACK")
                 except sqlite3.Error:
                     logger.exception("SQLite rollback failed during error handling.")
+                in_tx = False
+            conn.close()
+            conn = None
+
             if manifest is not None:
-                try:
-                    _restore_from_manifest(manifest)
-                    _cleanup_recovery_artifacts(manifest_path, manifest)
-                except Exception:
-                    logger.exception(
-                        "Failed to restore previous files; recovery manifest preserved at %s",
-                        manifest_path,
+                # Resolve commit boundary using a fresh connection before deciding file action
+                durable_state = _verify_run_commit_state(db_path, run_id)
+                if durable_state == "committed":
+                    commit_confirmed = True
+                    cleanup_warning = (
+                        f"Commit succeeded for run_id={run_id} despite post-commit exception ({exc}); "
+                        "published files retained and cleanup will resume if needed."
                     )
+                    logger.warning(cleanup_warning)
+                elif durable_state == "unverifiable":
+                    raise PublicationError(
+                        f"Publication error for run_id={run_id} and durable commit state in {db_path} "
+                        f"could not be verified ({exc}). Live files and recovery manifest at {manifest_path} "
+                        "have been preserved; inspect the database before retrying."
+                    ) from exc
+                else:
+                    try:
+                        _restore_from_manifest(manifest)
+                        _cleanup_recovery_artifacts(manifest_path, manifest)
+                    except Exception:
+                        logger.exception(
+                            "Failed to restore previous files; recovery manifest preserved at %s",
+                            manifest_path,
+                        )
+                    raise
             else:
                 if staging_dir.exists():
                     shutil.rmtree(staging_dir, ignore_errors=True)
                 if backup_dir.exists():
                     shutil.rmtree(backup_dir, ignore_errors=True)
-            raise
+                raise
         finally:
-            conn.close()
+            if conn is not None:
+                conn.close()
+
+        # Phase 2: Post-commit cleanup (isolated so cleanup failures NEVER roll back committed outputs)
+        if commit_confirmed and manifest is not None:
+            try:
+                _cleanup_recovery_artifacts(manifest_path, manifest)
+            except Exception as cleanup_exc:
+                cleanup_warning = (
+                    f"Committed run_id={run_id} succeeded, but cleanup encountered an error "
+                    f"({type(cleanup_exc).__name__}: {cleanup_exc}). Published files were kept; "
+                    "cleanup will resume automatically on the next invocation."
+                )
+                logger.warning(cleanup_warning)
+
+        for team in ALL_TEAMS:
+            logger.info(
+                "Exported queue %-30s -> %-34s (%d rows)",
+                team,
+                TEAM_FILENAMES[team],
+                team_counts[team],
+            )
+        logger.info("Exported rejects -> %s (%d rows)", output_dir / "rejects.csv", len(rejects))
+        logger.info(
+            "Published run_id=%s to %s (leads=%d, activities=%d, opps=%d, orders=%d, tickets=%d, rejects=%d, snapshot=%s)",
+            run_id,
+            db_path,
+            len(leads),
+            len(activities),
+            len(opportunities),
+            len(orders),
+            len(tickets),
+            len(rejects),
+            snapshot_status,
+        )
+
+        return {
+            "run_id": run_id,
+            "snapshot_status": snapshot_status,
+            "recovery_state": recovery_state,
+            "live_updated": True,
+            "cleanup_warning": cleanup_warning,
+            "queue_counts": team_counts,
+            "exported_rejects": len(rejects),
+        }
