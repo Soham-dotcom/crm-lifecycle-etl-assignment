@@ -7,6 +7,7 @@ Built for the **Furnishka CRM Lifecycle ETL** technical assignment.
 ## Contents
 - [Business Results (`2026-11-16`)](#business-results-as_of_date--2026-11-16-rules-v100)
 - [Reviewer Quickstart (Windows PowerShell)](#reviewer-quickstart-windows-powershell)
+- [Developer Checks (Lint, Format & Coverage)](#developer-checks-lint-format--coverage)
 - [Pipeline Architecture](#pipeline-architecture)
 - [Data & Output Reference](#data--output-reference)
 - [Repository Layout](#repository-layout)
@@ -28,16 +29,16 @@ Lead **`L0139`** (Apex Foods 36) has an `Escalated` ticket (`T00053`) **and** a 
 
 ## Reviewer Quickstart (Windows PowerShell)
 
-- **Supported Python:** Python 3.9+ (verified on Python 3.13.9).
-- **Dependencies:** `PyYAML` (runtime) and `pytest` (tests), listed in `requirements.txt`.
-- **Optional CLI:** The final `sqlite3` command requires the standalone `sqlite3` CLI; all Python commands use Python's built-in `sqlite3` module.
+- **Supported Python:** Python 3.9+ (verified on Python 3.13.9; CI matrix tests Python 3.9 and 3.13 on Windows and Linux).
+- **Runtime & test install:** `requirements.txt` (`PyYAML` + `pytest`).
+- **Optional CLI:** Step 5 requires the standalone `sqlite3` CLI; all Python commands use Python's built-in `sqlite3` module.
 
 ```powershell
 # 1. Create a virtual environment and install dependencies
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 
-# 2. Run the automated test suite (63 tests)
+# 2. Run the automated test suite (80 tests)
 .\.venv\Scripts\python.exe -m pytest -q
 
 # 3. Run the pipeline twice to verify idempotency
@@ -53,15 +54,28 @@ sqlite3 -readonly output/warehouse.db ".read sql/analytics.sql"
 
 ---
 
+## Developer Checks (Lint, Format & Coverage)
+
+Install developer tooling (`Ruff` + `pytest-cov`) from [`requirements-dev.txt`](requirements-dev.txt) or [`pyproject.toml`](pyproject.toml):
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m ruff check src tests
+.\.venv\Scripts\python.exe -m ruff format --check src tests
+.\.venv\Scripts\python.exe -m pytest -q --cov=src --cov-branch --cov-report=term-missing
+```
+
+---
+
 ## Pipeline Architecture
 
 ```mermaid
 flowchart LR
     Raw["data/raw/*.csv<br/>(5 CRM extracts)"] --> Extract["src/extract.py<br/>Header & zero-lead checks"]
-    Extract --> Clean["src/clean.py & src/dedupe.py<br/>Normalize, dedupe, remap FKs, quarantine"]
+    Extract --> Clean["src/clean.py & src/dedupe.py<br/>Normalize, dedupe, remap FKs,<br/>guard 0-survivor batches"]
     Clean --> Score["src/scoring.py<br/>Recency-weighted score + breakdown"]
     Score --> Route["src/routing.py<br/>12-stage precedence + actions & due dates"]
-    Route --> Publish["src/load.py<br/>OS lock + staging + manifest + SQLite commit"]
+    Route --> Publish["src/load.py<br/>OS lock + mode=ro recovery +<br/>staging + manifest + SQLite commit"]
     Publish --> DB["output/warehouse.db<br/>Current tables + immutable snapshots"]
     Publish --> Queues["output/queues/*.csv<br/>9 team queues + suppressed.csv"]
     Publish --> Rejects["output/rejects.csv<br/>33 quarantined rows with reasons"]
@@ -78,7 +92,7 @@ flowchart LR
   - `orders.csv`: `order_id, lead_id, order_date, amount, contract_end_date`
   - `tickets.csv`: `ticket_id, lead_id, opened_date, status, severity`
 - **Queue CSV fields (`output/queues/*.csv`):** Cleaned lead profile plus `lifecycle_stage`, `assigned_team`, `priority`, `lead_score`, `score_breakdown` (compact per-activity-type points reconciling to `lead_score`, or `none`), `is_customer`, `lifetime_value`, `latest_order_date`, `latest_contract_end_date`, `days_to_expiry`, `in_renewal_window`, `routing_reason`, `recommended_action`, `action_due_date` (ISO `YYYY-MM-DD`, blank for `suppressed.csv`), `as_of_date`, and `rule_version`.
-- **Rejects CSV (`output/rejects.csv`):** `source_table, record_id, original_lead_id, reject_reason, raw_payload` (JSON). Sample rejection reasons: `missing_email`, `invalid_email_format`, `duplicate_activity_id`, `future_activity_date`, `orphan_or_rejected_lead_id`.
+- **Rejects CSV (`output/rejects.csv`):** `source_table, record_id, original_lead_id, reject_reason, raw_payload` (JSON). Sample rejection reasons: `missing_email`, `invalid_email_format`, `duplicate_activity_id`, `future_activity_date`, `orphan_or_rejected_lead_id`. If 100% of leads are rejected, live queues remain untouched and diagnostic rejects are written to `output/.failed_runs/`.
 - **SQL analytics (`sql/analytics.sql`):** Questions 1–5 are the required Part C reports and default to the active published date in `lead_routing`. Stretch Query 6 compares two published dates in `fact_lead_lifecycle_snapshots` (returns rows only after two dates have been published).
 
 ---
@@ -87,12 +101,15 @@ flowchart LR
 
 | Path | Description |
 |---|---|
-| `config/rules.yaml` | Externalized scoring weights, thresholds, proposed SLA offsets, `rule_version`, and `effective_date` |
+| [`config/rules.yaml`](config/rules.yaml) | Externalized scoring weights, thresholds, proposed SLA offsets, `rule_version`, and `effective_date` |
 | `data/raw/` | Unmodified synthetic CRM CSV extracts |
 | [`docs/lifecycle_design.md`](docs/lifecycle_design.md) | **Part A:** 12 lifecycle stages, precedence rules, team ownership, and business assumptions |
-| [`docs/decisions.md`](docs/decisions.md) | **Part D:** Data quality reconciliation, OS lock, commit-safe recovery, troubleshooting, and ops |
+| [`docs/decisions.md`](docs/decisions.md) | **Part D:** Data quality reconciliation, OS lock, commit-safe recovery, troubleshooting runbook, and ops |
 | [`sql/schema.sql`](sql/schema.sql) | SQLite warehouse DDL (dimensions, facts, immutable daily snapshots, rejects, run log) |
 | [`sql/analytics.sql`](sql/analytics.sql) | **Part C:** All 5 analytics SQL queries with verified results + Service-held renewal breakdown |
 | `src/` | Modular ETL code (`config`, `extract`, `clean`, `dedupe`, `scoring`, `routing`, `load`, `pipeline`, `verify`) |
-| `tests/` | 63 `pytest` unit, header, effective-date, replay, process-kill, commit-boundary, and SQL tests |
+| `tests/` | 80 `pytest` unit, header, effective-date, replay, zero-survivor, missing-DB, cross-cwd, kill, and SQL tests |
 | `output/` | Generated SQLite warehouse, 10 team queue CSVs, and `rejects.csv` |
+| [`pyproject.toml`](pyproject.toml) | Project metadata and shared `pytest`, `ruff`, and `coverage` configuration |
+| [`.github/`](.github/) | Private GitHub Actions CI matrix, Dependabot schedule, PR template, and issue forms |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md) · [`CHANGELOG.md`](CHANGELOG.md) | Maintainer workflow, rule-change protocol, private data policy, and release history |

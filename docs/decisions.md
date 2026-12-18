@@ -15,47 +15,46 @@ Every input row is accounted for (`input = accepted + merged + rejected`); nothi
 
 ---
 
-## 2. Writer Locking, Commit Boundary & Crash Recovery
+## 2. Batch Guards, Writer Locking, Commit Boundary & Crash Recovery
 
-### OS-Level Writer Lock
-`src/load.py::destination_lock` acquires a non-blocking OS lock on an open file handle (`msvcrt.locking` on Windows; `fcntl.flock` on Linux/macOS) against a stable path (`output/.etl.lock`) for the entire recovery and publication cycle:
-- If another live process holds the lock, acquisition fails immediately with `ConcurrentWriterError` without modifying any outputs.
-- If a worker terminates abruptly (e.g., `SIGKILL` / `TerminateProcess`), the OS releases the handle lock automatically. The lock file is intentionally kept on disk (not unlinked) so competing processes cannot lock different inodes simultaneously; a leftover file alone never establishes ownership.
-- **Upgrade note:** Stop any workers using an older lock-file implementation before upgrading to handle-based locking.
+### Zero-Survivor Batch Protection & Failed-Batch Reports
+Header checks alone do not catch a batch where every email or date is corrupted. Immediately after `clean_and_dedupe_leads`, `src/pipeline.py` checks `len(leads) == 0`:
+- If zero leads survive cleaning, the run aborts **before** scoring, opening SQLite, or touching live queues, raising `EmptyLeadsBatchError` with `as_of_date`, `input` and `rejected` counts, and a reason summary (never printing raw payloads to console/CI logs).
+- Rejected lead rows are written to an isolated diagnostic file (`output/.failed_runs/failed_leads_<as_of_date>.csv`, excluded from git and live queues) for the CRM / Data Operations owner to triage with upstream source owners.
 
-### Isolated Publication vs. Cleanup Phases
-1. **Startup recovery:** Under the OS lock, `recover_unfinished_publication` inspects `output/.publish_manifest.json` (which records `run_id`, `output_dir`, `db_path`, staging/backup paths, and per-target `was_absent` flags). If the manifest points to a different `output_dir` or `--db-path`, recovery stops with `PublicationError` and preserves evidence.
-2. **Stage & validate:** All 10 queue CSVs and `rejects.csv` are written into `output/.staging_<run_id>/` and validated (headers, exact surviving `lead_id` membership, unique assignments, non-empty reasons, matching `as_of_date`, and reject count) before any live file is touched.
-3. **Pre-commit phase:** SQLite schema is initialized before `BEGIN IMMEDIATE`. Current tables, snapshots, and `etl_runs` (with `run_id`) are staged inside the open transaction. Existing live CSVs are backed up to `output/.backup_<run_id>/` and `.publish_manifest.json` is written atomically. All 11 staged CSVs replace the live targets, then SQLite commits.
-4. **Commit-boundary resolution:** On any exception during publication, a **fresh SQLite connection** checks whether `run_id` is durably recorded with `status = 'SUCCESS'` in `etl_runs`:
-   - **Confirmed uncommitted:** Roll back pending writes, restore prior live CSVs, remove only files newly created by the failed run (preserving recovery material if restoration fails), and exit nonzero.
-   - **Confirmed committed:** Keep all published CSVs—never roll them back to an earlier date. Cleanup runs in a separate post-commit phase; a transient cleanup error logs a warning (`cleanup_warning`), succeeds, and resumes idempotently on the next run.
-   - **Outcome unverifiable:** Preserve live files and recovery material, block further writes, and raise an explicit `PublicationError` with `run_id` and next steps.
-5. **Concurrent reader contract:** Independent CSV files and SQLite cannot switch instantaneously for arbitrary readers. Because `.etl.lock` may remain on disk while idle, downstream consumers should wait for the publisher's completion signal (orchestrator task dependency) or acquire an agreed reader guard rather than polling for lock-file absence.
+### OS-Level Writer Lock & Normalized Paths
+`src/load.py` resolves `output_dir` and `db_path` to absolute paths once at entry and acquires a non-blocking OS handle lock (`msvcrt.locking` on Windows; `fcntl.flock` on Linux/macOS) on stable `output/.etl.lock` for the full recovery and publication cycle:
+- Competing live writers fail immediately with `ConcurrentWriterError` without altering outputs.
+- If a worker terminates abruptly, the OS releases the handle lock automatically; the lock file stays on disk (never unlinked) so two processes cannot lock different inodes simultaneously.
+- Because all staging, backup, manifest, and target paths are derived from resolved `output_dir` (and legacy relative manifest paths are reconstructed strictly from the validated destination root + `run_id` + known export filenames), an operator or scheduler can safely retry from **any working directory** by passing the target `--output-dir` and `--db-path`.
 
----
-
-## 3. Rule Effective Dates, Historical Replays & Non-Destructive Rule Changes
-
-- **Effective-date enforcement:** `validate_rule_effective_date` rejects any run where `as_of_date < rules.effective_date` immediately after loading `config/rules.yaml`, on both fresh and existing warehouses.
-- **Immutable daily snapshots (`fact_lead_lifecycle_snapshots`):**
-  - **Newer date (`as_of_date > latest`):** Publishes a new snapshot and refreshes live tables and queues.
-  - **Latest date (`as_of_date == latest`):** Identical replay preserves the snapshot (`replayed_noop`) and regenerates missing exports; conflicting replay raises `SnapshotConflictError`.
-  - **Older date (`as_of_date < latest`):** Exact match returns a read-only `historical_replay_noop` without touching live tables or CSVs. Unpublished or conflicting older dates are rejected in the live destination (`HistoricalReplayError` / `SnapshotConflictError`); use archived extracts and rules with a separate `--output-dir` and `--db-path` for historical reconstruction.
-- **Rule change workflow (`60 → 70` SQL threshold):** Bump `rule_version` (`1.0.0 → 1.1.0`), set `effective_date` to the rollout date (`2026-11-17`), verify impact on fixed inputs (14 leads shift SQL → MQL on `2026-11-16`), and publish from `2026-11-17` onward while keeping earlier snapshots untouched.
+### Isolated Publication vs. Cleanup & Missing-Warehouse Protection
+1. **Startup recovery (`recover_unfinished_publication`):** Under the OS lock, if `output/.publish_manifest.json` exists, `_verify_run_commit_state` opens the recorded database in SQLite **read-only existing-file mode (`mode=ro`)**—which can never silently create a replacement database. Because schema initialization always creates `etl_runs` before any manifest is written, a missing database file or missing `etl_runs` table during pending recovery is treated as **`unverifiable`**, blocking rollback and preserving live CSVs and recovery evidence until database access is restored.
+2. **Pre-commit publication:** All 11 CSVs are staged in `output/.staging_<run_id>/` and validated before `BEGIN IMMEDIATE` stages SQLite updates, backs up live CSVs into `output/.backup_<run_id>/`, writes `.publish_manifest.json`, replaces all 11 live CSVs, and commits SQLite.
+3. **Commit-boundary resolution:**
+   - **Confirmed uncommitted** (existing DB & `etl_runs` readable, `run_id` absent): roll back pending writes, restore prior CSVs, delete only files newly introduced by the failed run, and exit nonzero.
+   - **Confirmed committed** (`run_id` recorded with `status = 'SUCCESS'`): keep all published CSVs; post-commit cleanup runs in an isolated phase so a cleanup error logs `cleanup_warning`, succeeds, and resumes on the next run.
+   - **Outcome unverifiable:** preserve all live files and recovery artifacts and raise `PublicationError` with `run_id` and expected `db_path`.
+4. **Concurrent reader contract:** Independent CSVs and SQLite cannot switch instantaneously for arbitrary readers, and `.etl.lock` remains on disk while idle. Downstream consumers must wait for the publisher's orchestrator completion signal or acquire a shared reader guard rather than polling for lock-file absence.
 
 ---
 
-## 4. Operational Troubleshooting & Monitoring
+## 3. Rule Effective Dates, Historical Replays & Routine Maintenance
 
-| Symptom / Error | Likely Cause | Operator Action |
-|---|---|---|
-| `ConcurrentWriterError` | Another live publisher holds the OS lock on `output/.etl.lock`. | Wait for the active job to finish; verify no hung process holds the handle before retrying. |
-| Interrupted publication (`.publish_manifest.json` present) | Worker stopped mid-publish or cleanup failed after commit. | Simply re-run with the same `--output-dir` and `--db-path`; startup recovery rolls back uncommitted runs or finishes cleanup for committed runs. |
-| `PublicationError` (uncertain commit / ambiguous destination) | DB unreadable during commit check, or `--db-path` differs from recorded manifest. | Do **not** delete `.publish_manifest.json` or `.backup_*`. Inspect the recorded database for `run_id` in `etl_runs`, then retry with the exact recorded `--db-path`. |
-| `HeaderValidationError` / `EmptyLeadsBatchError` | Upstream CRM renamed/dropped a column or exported 0 leads. | Prior live outputs are untouched. Fix the upstream extract and rerun. |
-| `RuleEffectiveDateError` | `as_of_date < rules.effective_date`. | Pass the intended `--as-of-date` or select the archived `rules.yaml` active for that date. |
+- **Effective-date enforcement:** `as_of_date < rules.effective_date` fails immediately (`RuleEffectiveDateError`) on both fresh and existing warehouses.
+- **Historical replay rules:** Replaying an older published date (`as_of_date < latest`) returns a read-only `historical_replay_noop` on an exact snapshot match, leaving live queues on the latest date. Conflicting or unpublished older dates fail (`SnapshotConflictError` / `HistoricalReplayError`); reconstruct historical dates using archived inputs/rules and a separate `--output-dir` and `--db-path`.
+- **Routine maintenance:** For every rule change (e.g., SQL threshold `60 → 70`, moving 14 leads SQL → MQL on `2026-11-16`), simulate old vs. proposed rules on fixed inputs, bump `rule_version` and `effective_date`, verify historical snapshots remain unchanged, review Dependabot updates monthly, and rehearse crash/missing-DB recovery whenever modifying `src/load.py`.
 
-### Implemented Checks vs. Proposed Nightly Monitoring
-- **Implemented today:** Strict header and zero-lead validation, effective-date enforcement, OS writer lock, commit-safe recovery, row reconciliation (`input = accepted + merged + rejected`), SQLite `PRAGMA foreign_keys = ON`, and `python -m src.verify --as-of-date <date>` (dual-run byte-for-byte idempotency, integrity/FK checks, score-breakdown reconciliation, and SQL verification).
-- **Proposed for production:** Nightly orchestration (Airflow/Dagster) triggered after all 5 extracts + checksum manifest arrive; immutable archival of raw extracts and `rules.yaml` per date; soft anomaly alerts (reject rate `> 5%` leads or `> 10%` activities, `> 15%` single-day stage swing without a `rule_version` bump, or an active queue dropping to 0 rows).
+---
+
+## 4. Operational Troubleshooting Runbook
+
+| Failure / Symptom | Preserved State | Operator Action | Retry Verification Check |
+|---|---|---|---|
+| `EmptyLeadsBatchError` (`0` raw rows or `0` surviving leads) | Prior live tables, snapshots, and all 11 CSVs untouched; isolated rejects saved to `output/.failed_runs/failed_leads_<date>.csv`. | Data Ops inspects `.failed_runs/` reason summary (without pasting raw payloads into chat/tickets), fixes upstream CRM export, and reruns. | Exit code `0`, `routed_leads > 0`, and `python -m src.verify --as-of-date <date>` passes. |
+| `PublicationError` (cannot verify durable commit state / missing DB) | Live CSVs, `.publish_manifest.json`, `.backup_*`, and `.staging_*` preserved; `mode=ro` prevented creating an empty DB. | **Do not** delete `.publish_manifest.json` or `.backup_*`. Restore filesystem/mount access to the recorded `--db-path`, then rerun. | Rerun logs `cleaned_committed` or `rolled_back_uncommitted`, `.publish_manifest.json` is removed, and live CSV dates match `lead_routing`. |
+| Interrupted worker / retry from a different working directory | `.publish_manifest.json` and `.backup_*` sit inside `output_dir`; lock handle released by OS on process exit. | Rerun from any working directory passing the exact `--output-dir` and `--db-path` of the target destination. | Zero files written in caller's cwd, `.publish_manifest.json` cleared, and `etl_runs` records `SUCCESS`. |
+| `PublicationError` (ambiguous manifest destination) | Live files and recovery artifacts preserved untouched. | Check `.publish_manifest.json` for recorded `output_dir` and `db_path`; retry with matching paths instead of pointing a new DB at an in-recovery output folder. | Recovery completes cleanly and `PRAGMA integrity_check` returns `ok`. |
+| `ConcurrentWriterError` | Active publisher continues undisturbed; competing run makes zero writes. | Wait for the active job to finish; check scheduler concurrency settings. | Subsequent single-writer run exits `0`. |
+| `HeaderValidationError` | Prior live warehouse and queues untouched. | Align upstream CSV headers with `EXPECTED_HEADERS` in `src/extract.py` and rerun. | `Extracted ...` logs appear for all 5 sources and pipeline exits `0`. |
+| `RuleEffectiveDateError` | Zero database or file writes. | Use the intended `--as-of-date` or pass `--config` pointing to the archived `rules.yaml` effective on that date. | `rule_version` in `lead_routing` matches expected effective rules. |

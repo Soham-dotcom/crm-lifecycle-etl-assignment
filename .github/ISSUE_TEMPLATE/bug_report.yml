@@ -1,0 +1,29 @@
+name: Bug Report
+description: Report a pipeline, recovery, cleaning, or SQL defect (use synthetic examples only)
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Privacy notice:** Do not include raw CRM payloads, customer data, or credentials.
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction Steps
+      description: Command, flags (`--as-of-date`, `--config`), and minimal synthetic input to reproduce.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs. Actual Behavior
+      description: What should happen vs. what happened (include error type and preserved/corrupted state).
+    validations:
+      required: true
+  - type: textarea
+    id: impact
+    attributes:
+      label: Affected Stages, Queues, or Recovery Guarantees
+    validations:
+      required: false

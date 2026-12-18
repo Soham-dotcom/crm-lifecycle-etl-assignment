@@ -1,0 +1,33 @@
+name: Business Rule Change Proposal
+description: Propose a scoring weight, threshold, SLA offset, or routing rule update
+title: "[Rule Proposal]: "
+labels: ["rules"]
+body:
+  - type: input
+    id: target_version
+    attributes:
+      label: Proposed rule_version & effective_date
+      placeholder: "e.g., rule_version: 1.1.0, effective_date: 2026-11-17"
+    validations:
+      required: true
+  - type: textarea
+    id: change
+    attributes:
+      label: Rule / Threshold Change
+      description: Describe the exact config or precedence change and stakeholder sign-off.
+    validations:
+      required: true
+  - type: textarea
+    id: impact
+    attributes:
+      label: Fixed-Input Impact Comparison
+      description: Stage/team movement counts when simulated against fixed reference inputs.
+    validations:
+      required: true
+  - type: textarea
+    id: rollback
+    attributes:
+      label: Compatibility & Rollback Plan
+      description: Confirm historical snapshots remain immutable and state rollback procedure.
+    validations:
+      required: true
