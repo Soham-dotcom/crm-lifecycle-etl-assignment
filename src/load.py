@@ -184,23 +184,41 @@ def destination_lock(output_dir: Path) -> Iterator[Path]:
 
 
 def _verify_run_commit_state(db_path: Path, run_id: str) -> str:
-    """Verify durable commit outcome for run_id using a fresh SQLite connection.
+    """Verify durable commit outcome for run_id using a read-only existing-file connection.
+
+    Whenever a recovery manifest exists, schema initialization has already created
+    the database and its etl_runs audit table. Therefore a missing database file or
+    missing etl_runs table during pending recovery is treated as 'unverifiable' so
+    committed CSVs and recovery evidence are never rolled back blindly.
 
     Returns:
       - 'committed'    : run_id is durably recorded with status='SUCCESS' in etl_runs
-      - 'uncommitted'  : database is readable and run_id is not recorded as SUCCESS
-      - 'unverifiable' : database cannot be opened or queried safely
+      - 'uncommitted'  : existing database & etl_runs are readable and run_id is absent
+      - 'unverifiable' : database is missing, lacks etl_runs, or cannot be queried safely
     """
-    if not db_path.exists():
-        return "uncommitted"
+    resolved_db = db_path.resolve()
+    if not resolved_db.is_file():
+        logger.error(
+            "Database %s is missing while verifying commit state for run_id=%s.",
+            resolved_db,
+            run_id,
+        )
+        return "unverifiable"
+
     conn: Optional[sqlite3.Connection] = None
     try:
-        conn = sqlite3.connect(db_path)
+        ro_uri = f"{resolved_db.as_uri()}?mode=ro"
+        conn = sqlite3.connect(ro_uri, uri=True)
         table_exists = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='etl_runs'"
         ).fetchone()
         if not table_exists:
-            return "uncommitted"
+            logger.error(
+                "Audit table etl_runs is missing in %s while verifying run_id=%s.",
+                resolved_db,
+                run_id,
+            )
+            return "unverifiable"
         rows = conn.execute("SELECT counts_json FROM etl_runs WHERE status = 'SUCCESS'").fetchall()
         for (counts_json,) in rows:
             try:
@@ -211,7 +229,7 @@ def _verify_run_commit_state(db_path: Path, run_id: str) -> str:
                 return "committed"
         return "uncommitted"
     except sqlite3.Error as exc:
-        logger.error("Unable to verify commit state for run_id=%s in %s: %s", run_id, db_path, exc)
+        logger.error("Unable to verify commit state for run_id=%s in %s: %s", run_id, resolved_db, exc)
         return "unverifiable"
     finally:
         if conn is not None:
@@ -298,8 +316,9 @@ def recover_unfinished_publication(output_dir: Path, db_path: Path) -> str:
 
     if commit_state == "unverifiable":
         raise PublicationError(
-            f"Cannot verify durable commit state for run_id={run_id} in {target_db}. "
-            "Published files and recovery manifest have been preserved; inspect the database before retrying."
+            f"Cannot verify durable commit state for run_id={run_id}: expected readable warehouse "
+            f"with etl_runs table at {target_db.resolve()}. Live files and recovery manifest have "
+            "been preserved; restore access to the recorded database and retry."
         )
 
     if commit_state == "committed":

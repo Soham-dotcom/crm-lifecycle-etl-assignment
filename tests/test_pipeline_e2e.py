@@ -598,3 +598,65 @@ def test_all_invalid_leads_batch_rejected_without_emptying_queues(tmp_path, capl
     res_fixed = run_pipeline(as_of_date=NEXT_DAY, output_dir=out_dir, db_path=db_path)
     assert res_fixed["snapshot_status"] == "published"
     assert res_fixed["routed_leads"] == 240
+
+
+def test_missing_or_empty_warehouse_during_recovery_preserves_evidence(tmp_path, monkeypatch):
+    import shutil
+
+    out_dir = tmp_path / "output"
+    custom_db = tmp_path / "custom_db_dir" / "warehouse_custom.db"
+    cfg_nov17 = _write_rules(tmp_path, "rules_v11.yaml", rule_version="1.1.0", effective_date="2026-11-17", sql_score=70)
+
+    # 1. Publish Nov 16, then publish Nov 17 with a cleanup interruption on first cleanup step
+    run_pipeline(as_of_date=AS_OF, output_dir=out_dir, db_path=custom_db)
+
+    real_remove = load_mod._remove_path
+
+    def fail_cleanup(_path):
+        raise OSError("Simulated cleanup interruption leaving staging, backup, and manifest")
+
+    monkeypatch.setattr(load_mod, "_remove_path", fail_cleanup)
+    res_nov17 = run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=out_dir, db_path=custom_db)
+    monkeypatch.setattr(load_mod, "_remove_path", real_remove)
+
+    committed_run_id = res_nov17["run_id"]
+    manifest_path = out_dir / MANIFEST_FILENAME
+    assert manifest_path.exists()
+    manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    backup_dir = Path(manifest_data["backup_dir"])
+    staging_dir = Path(manifest_data["staging_dir"])
+    assert backup_dir.exists() and staging_dir.exists()
+
+    nov17_csvs = _read_all_csv_bytes(out_dir)
+
+    # 2. Temporarily move ONLY the database aside -> recovery MUST NOT roll back or create a replacement DB
+    moved_db = tmp_path / "moved_warehouse.db"
+    shutil.move(str(custom_db), str(moved_db))
+    assert not custom_db.exists()
+
+    with pytest.raises(load_mod.PublicationError) as exc_missing:
+        run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=out_dir, db_path=custom_db)
+
+    err_text = str(exc_missing.value)
+    assert committed_run_id in err_text
+    assert str(custom_db.resolve()) in err_text
+    assert not custom_db.exists()  # mode=ro must never silently create an empty replacement DB
+    assert _read_all_csv_bytes(out_dir) == nov17_csvs
+    assert manifest_path.exists() and backup_dir.exists() and staging_dir.exists()
+
+    # 3. Empty/uninitialized DB missing etl_runs table during pending recovery is also unverifiable
+    sqlite3.connect(custom_db).close()
+    with pytest.raises(load_mod.PublicationError) as exc_no_table:
+        run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=out_dir, db_path=custom_db)
+    assert committed_run_id in str(exc_no_table.value)
+    assert _read_all_csv_bytes(out_dir) == nov17_csvs
+    assert manifest_path.exists() and backup_dir.exists()
+    custom_db.unlink()
+
+    # 4. Restore the original database and retry -> committed run finishes cleanup and preserves Nov 17
+    shutil.move(str(moved_db), str(custom_db))
+    res_restored = run_pipeline(as_of_date=NEXT_DAY, config_path=cfg_nov17, output_dir=out_dir, db_path=custom_db)
+    assert res_restored["recovery_state"] == "cleaned_committed"
+    assert res_restored["snapshot_status"] == "replayed_noop"
+    assert _read_all_csv_bytes(out_dir) == nov17_csvs
+    assert not manifest_path.exists() and not backup_dir.exists() and not staging_dir.exists()
