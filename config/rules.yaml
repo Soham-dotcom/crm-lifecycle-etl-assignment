@@ -21,3 +21,10 @@ thresholds:
   renewal_critical_days: 15
   onboarding_window_days: 30
   recent_activity_days: 90
+
+# Proposed calendar-day SLA offsets from as_of_date (confirm calendar vs business days with stakeholders)
+action_due_offsets_days:
+  Critical: 0
+  High: 1
+  Medium: 3
+  Low: 7

@@ -9,6 +9,12 @@ from typing import Dict
 
 import yaml
 
+REQUIRED_PRIORITIES = ("Critical", "High", "Medium", "Low")
+
+
+class RuleEffectiveDateError(ValueError):
+    """Raised when a pipeline run date precedes the configured rule version's effective_date."""
+
 
 @dataclass(frozen=True)
 class ScoringConfig:
@@ -35,6 +41,16 @@ class RulesConfig:
     effective_date: date
     scoring: ScoringConfig
     thresholds: ThresholdsConfig
+    action_due_offsets_days: Dict[str, int]
+
+
+def validate_rule_effective_date(as_of_date: date, rules: RulesConfig) -> None:
+    """Ensure the pipeline run date is on or after the rule version's effective_date."""
+    if as_of_date < rules.effective_date:
+        raise RuleEffectiveDateError(
+            f"Rule version {rules.rule_version} is not effective until {rules.effective_date.isoformat()}; "
+            f"cannot apply to as_of_date={as_of_date.isoformat()}."
+        )
 
 
 def load_rules(config_path: Path) -> RulesConfig:
@@ -83,9 +99,23 @@ def load_rules(config_path: Path) -> RulesConfig:
     if thresholds.renewal_critical_days > thresholds.renewal_window_days:
         raise ValueError("renewal_critical_days cannot exceed renewal_window_days")
 
+    offsets_raw = raw.get("action_due_offsets_days")
+    if not isinstance(offsets_raw, dict):
+        raise ValueError("action_due_offsets_days mapping is required")
+
+    offsets: Dict[str, int] = {}
+    for prio in REQUIRED_PRIORITIES:
+        if prio not in offsets_raw:
+            raise ValueError(f"Missing action_due_offsets_days entry for priority '{prio}'")
+        val = offsets_raw[prio]
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            raise ValueError(f"action_due_offsets_days['{prio}'] must be a non-negative integer")
+        offsets[prio] = val
+
     return RulesConfig(
         rule_version=rule_version,
         effective_date=effective_date,
         scoring=scoring,
         thresholds=thresholds,
+        action_due_offsets_days=offsets,
     )
