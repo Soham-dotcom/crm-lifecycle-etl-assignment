@@ -7,23 +7,30 @@ Thank you for maintaining the **CRM Lifecycle ETL** repository. Follow these pra
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m pip check
 ```
 
-Runtime-only environments need only `requirements.txt` (`PyYAML`).
+Runtime-only environments (`src.pipeline` and `src.verify`) need only `requirements.txt` (`PyYAML`):
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
 
 ## 2. Branching & Focused Commits
 
 - Use short, descriptive branch names: `fix/<defect>`, `feat/<enhancement>`, `docs/<topic>`, or `rules/v<version>`.
-- Keep reliability fixes, formatting changes, and rule-version updates in separate commits so reviewers can audit behavioral diffs independently.
+- Keep reliability fixes, formatting changes, dependency updates, and rule-version updates in separate commits so reviewers can audit behavioral diffs independently.
 - **Test first for defects:** Add a failing regression test that reproduces the bug before implementing the fix.
 
 ## 3. Required Local Checks Before Pushing
 
 ```powershell
-python -m ruff check src tests
-python -m ruff format --check src tests
-python -m pytest -q --cov=src --cov-branch --cov-report=term-missing
-python -m src.verify --as-of-date 2026-11-16
+.\.venv\Scripts\python.exe -m pip check
+.\.venv\Scripts\python.exe -m ruff check src tests
+.\.venv\Scripts\python.exe -m ruff format --check src tests
+.\.venv\Scripts\python.exe -m pytest -q --cov=src --cov-branch --cov-report=term-missing
+.\.venv\Scripts\python.exe -m src.verify --as-of-date 2026-11-16
 ```
 
 ## 4. Proposing a Business Rule Change

@@ -7,7 +7,7 @@ Built for the **Furnishka CRM Lifecycle ETL** technical assignment.
 ## Contents
 - [Business Results (`2026-11-16`)](#business-results-as_of_date--2026-11-16-rules-v100)
 - [Reviewer Quickstart (Windows PowerShell)](#reviewer-quickstart-windows-powershell)
-- [Developer Checks (Lint, Format & Coverage)](#developer-checks-lint-format--coverage)
+- [Runtime-Only Installation](#runtime-only-installation)
 - [Pipeline Architecture](#pipeline-architecture)
 - [Data & Output Reference](#data--output-reference)
 - [Repository Layout](#repository-layout)
@@ -29,41 +29,49 @@ Lead **`L0139`** (Apex Foods 36) has an `Escalated` ticket (`T00053`) **and** a 
 
 ## Reviewer Quickstart (Windows PowerShell)
 
-- **Supported Python:** Python 3.9+ (verified on Python 3.13.9; CI matrix tests Python 3.9 and 3.13 on Windows and Linux).
-- **Runtime & test install:** `requirements.txt` (`PyYAML` + `pytest`).
-- **Optional CLI:** Step 5 requires the standalone `sqlite3` CLI; all Python commands use Python's built-in `sqlite3` module.
+- **Supported Python:** Python 3.9+ (verified locally on Python 3.13.9; GitHub Actions CI tests Python 3.9 and 3.13 on Linux and Windows).
+- **Dependencies:** [`requirements.txt`](requirements.txt) is runtime-only (`PyYAML`); [`requirements-dev.txt`](requirements-dev.txt) adds `pytest`, `pytest-cov`, and `ruff` for full verification.
+- **Optional CLI:** Step 6 requires the standalone `sqlite3` CLI; all Python commands use Python's built-in `sqlite3` module.
 
 ```powershell
-# 1. Create a virtual environment and install dependencies
+# 1. Create a virtual environment and install developer + test dependencies
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m pip check
 
-# 2. Run the automated test suite (80 tests)
-.\.venv\Scripts\python.exe -m pytest -q
+# 2. Run Ruff lint and formatting checks
+.\.venv\Scripts\python.exe -m ruff check src tests
+.\.venv\Scripts\python.exe -m ruff format --check src tests
 
-# 3. Run the pipeline twice to verify idempotency
+# 3. Run the automated test suite with branch coverage (80 tests)
+.\.venv\Scripts\python.exe -m pytest -q --cov=src --cov-branch --cov-report=term-missing
+
+# 4. Run the pipeline twice to verify idempotency
 .\.venv\Scripts\python.exe -m src.pipeline --as-of-date 2026-11-16
 .\.venv\Scripts\python.exe -m src.pipeline --as-of-date 2026-11-16
 
-# 4. Run the one-command verifier (isolated dual-run + integrity + SQL checks)
+# 5. Run the one-command verifier (isolated dual-run + integrity + SQL checks)
 .\.venv\Scripts\python.exe -m src.verify --as-of-date 2026-11-16
 
-# 5. (Optional, requires standalone sqlite3 CLI) Execute Part C SQL directly
+# 6. (Optional, requires standalone sqlite3 CLI) Execute Part C SQL directly
 sqlite3 -readonly output/warehouse.db ".read sql/analytics.sql"
 ```
 
 ---
 
-## Developer Checks (Lint, Format & Coverage)
+## Runtime-Only Installation
 
-Install developer tooling (`Ruff` + `pytest-cov`) from [`requirements-dev.txt`](requirements-dev.txt) or [`pyproject.toml`](pyproject.toml):
+To run the pipeline and verifier without installing test or lint packages:
 
 ```powershell
-.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
-.\.venv\Scripts\python.exe -m ruff check src tests
-.\.venv\Scripts\python.exe -m ruff format --check src tests
-.\.venv\Scripts\python.exe -m pytest -q --cov=src --cov-branch --cov-report=term-missing
+python -m venv .venv-runtime
+.\.venv-runtime\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv-runtime\Scripts\python.exe -m pip check
+.\.venv-runtime\Scripts\python.exe -m src.pipeline --as-of-date 2026-11-16
+.\.venv-runtime\Scripts\python.exe -m src.verify --as-of-date 2026-11-16
 ```
+
+For the proposed nightly production schedule, anomaly detection, alerting, and rule-change walkthroughs (Part D), see [`docs/decisions.md` §4–§5](docs/decisions.md#4-proposed-nightly-production-operations-part-d).
 
 ---
 
@@ -104,12 +112,12 @@ flowchart LR
 | [`config/rules.yaml`](config/rules.yaml) | Externalized scoring weights, thresholds, proposed SLA offsets, `rule_version`, and `effective_date` |
 | `data/raw/` | Unmodified synthetic CRM CSV extracts |
 | [`docs/lifecycle_design.md`](docs/lifecycle_design.md) | **Part A:** 12 lifecycle stages, precedence rules, team ownership, and business assumptions |
-| [`docs/decisions.md`](docs/decisions.md) | **Part D:** Data quality reconciliation, OS lock, commit-safe recovery, troubleshooting runbook, and ops |
+| [`docs/decisions.md`](docs/decisions.md) | **Part D:** Data quality reconciliation, crash recovery, nightly production ops, and troubleshooting |
 | [`sql/schema.sql`](sql/schema.sql) | SQLite warehouse DDL (dimensions, facts, immutable daily snapshots, rejects, run log) |
 | [`sql/analytics.sql`](sql/analytics.sql) | **Part C:** All 5 analytics SQL queries with verified results + Service-held renewal breakdown |
 | `src/` | Modular ETL code (`config`, `extract`, `clean`, `dedupe`, `scoring`, `routing`, `load`, `pipeline`, `verify`) |
 | `tests/` | 80 `pytest` unit, header, effective-date, replay, zero-survivor, missing-DB, cross-cwd, kill, and SQL tests |
 | `output/` | Generated SQLite warehouse, 10 team queue CSVs, and `rejects.csv` |
-| [`pyproject.toml`](pyproject.toml) | Project metadata and shared `pytest`, `ruff`, and `coverage` configuration |
+| [`pyproject.toml`](pyproject.toml) | Project metadata, runtime vs. dev dependency definitions, and `pytest` / `ruff` / `coverage` settings |
 | [`.github/`](.github/) | Private GitHub Actions CI matrix, Dependabot schedule, PR template, and issue forms |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md) · [`CHANGELOG.md`](CHANGELOG.md) | Maintainer workflow, rule-change protocol, private data policy, and release history |

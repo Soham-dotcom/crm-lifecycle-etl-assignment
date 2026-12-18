@@ -15,17 +15,17 @@ Every input row is accounted for (`input = accepted + merged + rejected`); nothi
 
 ---
 
-## 2. Batch Guards, Writer Locking, Commit Boundary & Crash Recovery
+## 2. Batch Guards, Writer Locking, Commit Boundary & Crash Recovery (Implemented Today)
 
 ### Zero-Survivor Batch Protection & Failed-Batch Reports
 Header checks alone do not catch a batch where every email or date is corrupted. Immediately after `clean_and_dedupe_leads`, `src/pipeline.py` checks `len(leads) == 0`:
 - If zero leads survive cleaning, the run aborts **before** scoring, opening SQLite, or touching live queues, raising `EmptyLeadsBatchError` with `as_of_date`, `input` and `rejected` counts, and a reason summary (never printing raw payloads to console/CI logs).
-- Rejected lead rows are written to an isolated diagnostic file (`output/.failed_runs/failed_leads_<as_of_date>.csv`, excluded from git and live queues) for the CRM / Data Operations owner to triage with upstream source owners.
+- Rejected lead rows are written to an isolated diagnostic file (`output/.failed_runs/failed_leads_<as_of_date>.csv`, excluded from git and live queues) for **Data Operations** to triage with upstream CRM owners.
 
-### OS-Level Writer Lock & Normalized Paths
+### OS-Level Writer Lock & Cross-Directory Path Normalization
 `src/load.py` resolves `output_dir` and `db_path` to absolute paths once at entry and acquires a non-blocking OS handle lock (`msvcrt.locking` on Windows; `fcntl.flock` on Linux/macOS) on stable `output/.etl.lock` for the full recovery and publication cycle:
 - Competing live writers fail immediately with `ConcurrentWriterError` without altering outputs.
-- If a worker terminates abruptly, the OS releases the handle lock automatically; the lock file stays on disk (never unlinked) so two processes cannot lock different inodes simultaneously.
+- If a worker terminates abruptly, the OS releases the handle lock automatically; the lock file remains on disk (never unlinked) so two processes cannot lock different inodes simultaneously.
 - Because all staging, backup, manifest, and target paths are derived from resolved `output_dir` (and legacy relative manifest paths are reconstructed strictly from the validated destination root + `run_id` + known export filenames), an operator or scheduler can safely retry from **any working directory** by passing the target `--output-dir` and `--db-path`.
 
 ### Isolated Publication vs. Cleanup & Missing-Warehouse Protection
@@ -39,15 +39,53 @@ Header checks alone do not catch a batch where every email or date is corrupted.
 
 ---
 
-## 3. Rule Effective Dates, Historical Replays & Routine Maintenance
+## 3. Rule Effective Dates & Historical Replay Protection (Implemented Today)
 
 - **Effective-date enforcement:** `as_of_date < rules.effective_date` fails immediately (`RuleEffectiveDateError`) on both fresh and existing warehouses.
 - **Historical replay rules:** Replaying an older published date (`as_of_date < latest`) returns a read-only `historical_replay_noop` on an exact snapshot match, leaving live queues on the latest date. Conflicting or unpublished older dates fail (`SnapshotConflictError` / `HistoricalReplayError`); reconstruct historical dates using archived inputs/rules and a separate `--output-dir` and `--db-path`.
-- **Routine maintenance:** For every rule change (e.g., SQL threshold `60 → 70`, moving 14 leads SQL → MQL on `2026-11-16`), simulate old vs. proposed rules on fixed inputs, bump `rule_version` and `effective_date`, verify historical snapshots remain unchanged, review Dependabot updates monthly, and rehearse crash/missing-DB recovery whenever modifying `src/load.py`.
 
 ---
 
-## 4. Operational Troubleshooting Runbook
+## 4. Proposed Nightly Production Operations (Part D)
+
+*(Note: `.github/workflows/ci.yml` runs code lint, tests, and verification on repository pushes and pull requests. The section below describes the **proposed nightly production process** for running this pipeline against live CRM extracts, clearly distinguished from the checks already implemented in code above.)*
+
+### Nightly Schedule, Input Arrival & Archival (Proposed)
+1. **Schedule & `--as-of-date`:** Trigger nightly at **02:00 UTC** via an orchestrator (e.g., Airflow or Dagster), passing the scheduled UTC business date explicitly as `--as-of-date YYYY-MM-DD` (never reading the system clock; `2026-11-16` remains the reproducible assignment reference date).
+2. **Pre-execution gates:** An upstream file-arrival sensor waits for all five extracts (`leads.csv`, `activities.csv`, `opportunities.csv`, `orders.csv`, `tickets.csv`) and a producer manifest/checksum stamped for the same business date. Before invoking transformation, the job verifies extract freshness, file completeness, and required headers (`src/extract.py`).
+3. **Immutable input archival:** Archive the five raw extracts alongside the exact `config/rules.yaml` (`rule_version`) used for that date (e.g., `s3://furnishka-crm-archive/as_of_date=YYYY-MM-DD/rule_version=X.Y.Z/`) so any past decision can be audited or reconstructed in an isolated destination.
+
+### Detecting a Bad Run: Hard Failures vs. Silent Anomalies
+- **Hard failures (implemented in code — nonzero exit before live publication):**
+  - Missing extract file (`FileNotFoundError`), missing/duplicate/blank header (`HeaderValidationError`), zero raw leads or zero surviving leads after cleaning (`EmptyLeadsBatchError`), premature rule version (`RuleEffectiveDateError`), row reconciliation mismatch (`input != accepted + merged + rejected`), SQLite foreign-key violation, staged CSV lead-membership/uniqueness mismatch, or uncertain commit state (`PublicationError`).
+- **Missed-run SLA & silent statistical anomalies (proposed orchestrator post-checks before releasing downstream queues):**
+  - **Missed-run cutoff:** Verify at **03:00 UTC** that `etl_runs` contains a `status = 'SUCCESS'` record whose `as_of_date` matches the scheduled business date and that `lead_routing` reflects that active date.
+  - **Statistical drift gates** *(proposed thresholds to confirm with business stakeholders)*: Compare `etl_runs.counts_json` against the trailing 7-day baseline of successful runs and hold downstream dispatch if:
+    - Any table's rejection rate exceeds **2× its 7-day rolling baseline** (or `> 5%` of leads / `> 10%` of activities).
+    - Total active customer count (`is_customer = 1`) or renewal-window LTV drops by **`> 10%`** day-over-day.
+    - A normally populated operational queue (such as **Service** or **Renewals**) unexpectedly drops to **`0` rows**, or any single lifecycle stage shifts by **`> 15%`** without a scheduled `rule_version` bump.
+
+### Notifications, Quarantine & Retry Policy (Proposed)
+- **Who is notified:** Page/alert **Data Operations** (PagerDuty + `#crm-data-alerts` Slack) on any nonzero pipeline exit, missed **03:00 UTC** completion cutoff, or statistical drift alert. Copy **CRM / RevOps** when an anomaly holds queue delivery past 03:30 UTC.
+- **Downstream gating:** Downstream CRM sync and automated outreach workflows depend on both the pipeline task succeeding **and** the post-run anomaly check passing. If an anomaly fires, downstream sync is paused so sales/marketing teams continue working from the prior validated CRM state while Data Ops investigates.
+- **Retry policy:**
+  - *Transient infrastructure errors* (e.g., temporary storage/network mount hiccup, `ConcurrentWriterError`): orchestrator retries automatically up to **2 times** with a **10-minute backoff**; startup manifest recovery repairs any interrupted write safely.
+  - *Data, header, or drift failures* (`HeaderValidationError`, `EmptyLeadsBatchError`, `RuleEffectiveDateError`, statistical anomaly): **do not auto-retry**; preserve `.publish_manifest.json`, `.backup_*`, and `.failed_runs/`, diagnose the upstream extract, and rerun manually once fixed.
+
+### Operational Scenario Walkthroughs
+1. **Missing extract (`orders.csv` absent at 02:00 UTC):**
+   - *Detection:* The arrival sensor holds the run until the **03:00 UTC** SLA monitor alerts Data Operations (and if invoked directly, `extract_all` exits nonzero with `FileNotFoundError: orders.csv` before opening SQLite or staging files).
+   - *History & recovery:* Prior live queues, `lead_routing`, and `fact_lead_lifecycle_snapshots` remain completely untouched. Once the upstream job delivers `orders.csv`, Data Ops triggers the `as_of_date` run normally.
+2. **Successful exit (`0`) with a suspicious drop in customers:**
+   - *Detection:* Suppose an upstream CRM filter bug exports `orders.csv` with valid headers and 3 valid rows instead of 68. The pipeline reconciles `3` orders cleanly and exits `0`, publishing to the staging/warehouse boundary—**but** the proposed post-run drift gate sees customer count drop from `62` to `3` (`-95%` vs. the 7-day baseline) and **blocks downstream CRM/email ingestion** while paging Data Ops.
+   - *History & recovery:* Prior dates' rows in `fact_lead_lifecycle_snapshots` remain 100% intact. Because immutable snapshots block silently overwriting an already-published `as_of_date` with conflicting decisions (`SnapshotConflictError`), Data Ops either rebuilds the warehouse from the previous night's backup/archived snapshots plus the corrected extract before downstream release, or publishes a documented corrective snapshot policy—ensuring bad commercial outreach never reaches customers.
+3. **Rule change (`SQL` score threshold moves from `60` to `70`):**
+   - *Rollout:* Simulate `v1.0.0` vs. `v1.1.0` on fixed inputs first (on `2026-11-16`, exactly **14 leads** shift from `Sales-qualified lead (SQL)` to `Marketing-qualified lead (MQL)`). Commit `config/rules.yaml` with `rule_version: "1.1.0"`, `effective_date: "2026-11-17"`, and `sql_score: 70`.
+   - *History preservation:* `RuleEffectiveDateError` prevents `v1.1.0` from ever running against dates `< 2026-11-17`. On `2026-11-17`, `fact_lead_lifecycle_snapshots` records new decisions under `rule_version = '1.1.0'` while every `2026-11-16` snapshot row remains permanently recorded under `rule_version = '1.0.0'`.
+
+---
+
+## 5. Operational Troubleshooting Runbook (Implemented Behavior)
 
 | Failure / Symptom | Preserved State | Operator Action | Retry Verification Check |
 |---|---|---|---|

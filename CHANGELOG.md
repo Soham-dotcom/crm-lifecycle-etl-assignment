@@ -7,6 +7,16 @@ All notable codebase and operational changes are documented here.
 
 - Ongoing repository maintenance and monthly dependency review.
 
+## [1.2.1] - 2026-12-18
+
+### Fixed
+- Pin `ubuntu-24.04` for the Linux Python 3.9 CI job while retaining `ubuntu-latest` for Python 3.13 and `windows-latest` for Python 3.9/3.13, resolving Python 3.9 binary availability on Ubuntu 26.04.
+- Upgrade pinned `actions/checkout` (`v7.0.1`) and `actions/setup-python` (`v7.1.0`) to official Node 24 commits, eliminating Node 20 runtime deprecation warnings.
+
+### Changed
+- Keep `requirements.txt` strictly runtime-only (`PyYAML`) and move `pytest` alongside `pytest-cov` and `ruff` in `requirements-dev.txt`, aligned with `pyproject.toml` and `README.md`.
+- Expand Part D nightly production operations in `docs/decisions.md` (02:00 UTC schedule, 03:00 UTC SLA cutoff, hard vs. silent anomaly thresholds, notification/retry policy, and scenario walkthroughs).
+
 ## [1.2.0] - 2026-12-18
 
 ### Fixed
