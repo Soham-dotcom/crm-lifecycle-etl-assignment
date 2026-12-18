@@ -1,0 +1,17 @@
+# Binary SQLite artifacts
+*.db binary
+*.sqlite binary
+*.sqlite3 binary
+
+# Preserve exact bytes on supplied raw extracts and exported CSVs
+data/raw/*.csv -text
+output/**/*.csv -text
+output/*.csv -text
+
+# Standardize source and documentation line endings
+*.py text eol=lf
+*.sql text eol=lf
+*.toml text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.md text eol=lf
