@@ -1,15 +1,22 @@
 # CRM Lifecycle ETL Pipeline
 
-A deterministic, idempotent, recoverable nightly ETL pipeline that turns raw CRM extracts into clean relational warehouse tables and actionable team work queues—giving every clean lead one accountable owner, a priority, a recommended next action, a deadline, and a verifiable reason.
+A deterministic, idempotent, crash-recoverable nightly ETL pipeline that turns raw CRM extracts into clean relational warehouse tables and actionable team work queues—giving every clean lead one accountable owner, a priority, a recommended next action, a deadline, and a verifiable reason.
 
 Built for the **Furnishka CRM Lifecycle ETL** technical assignment.
+
+## Contents
+- [Business Results (`2026-11-16`)](#business-results-as_of_date--2026-11-16-rules-v100)
+- [Reviewer Quickstart (Windows PowerShell)](#reviewer-quickstart-windows-powershell)
+- [Pipeline Architecture](#pipeline-architecture)
+- [Data & Output Reference](#data--output-reference)
+- [Repository Layout](#repository-layout)
 
 ---
 
 ## Business Results (`as_of_date = 2026-11-16`, `rules v1.0.0`)
 
 - **240 surviving leads** reconciled from `1,471` raw rows (`1,428` accepted, `10` duplicate leads merged with `20` child activities remapped, `33` unusable rows quarantined in [`output/rejects.csv`](output/rejects.csv)).
-- **229 actionable leads** routed across 9 operational team queues + **11 disqualified leads** isolated in the [`suppressed.csv`](output/queues/suppressed.csv) audit queue.
+- **229 actionable leads** routed across 9 operational team queues + **11 disqualified leads** isolated in [`output/queues/suppressed.csv`](output/queues/suppressed.csv) (audit only).
 - **\$423,000 observed LTV in the 60-day renewal window** (`12` customers): `9` owned by Renewals (\$298,000) and `3` (`L0123`, `L0139`, `L0175`) held by Service for urgent support issues (\$125,000, or **29.55%**).
 - **Top SQL-or-better acquisition channel:** **Paid Search** at `23 / 34` (**67.65%**), followed by Trade Show (`66.67%`) and Referral (`61.76%`).
 - **7 customers with high-severity unresolved tickets**, led by `L0118` (\$120,000 LTV).
@@ -19,29 +26,29 @@ Lead **`L0139`** (Apex Foods 36) has an `Escalated` ticket (`T00053`) **and** a 
 
 ---
 
-## Quickstart (Clean Checkout)
+## Reviewer Quickstart (Windows PowerShell)
 
-Requires **Python 3.9+** (uses stdlib `sqlite3`, `PyYAML`, and `pytest`).
+- **Supported Python:** Python 3.9+ (verified on Python 3.13.9).
+- **Dependencies:** `PyYAML` (runtime) and `pytest` (tests), listed in `requirements.txt`.
+- **Optional CLI:** The final `sqlite3` command requires the standalone `sqlite3` CLI; all Python commands use Python's built-in `sqlite3` module.
 
 ```powershell
-# 1. Install dependencies
-python -m pip install -r requirements.txt
+# 1. Create a virtual environment and install dependencies
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 
-# 2. Run the automated test suite (59 tests)
-python -m pytest -q
+# 2. Run the automated test suite (63 tests)
+.\.venv\Scripts\python.exe -m pytest -q
 
 # 3. Run the pipeline twice to verify idempotency
-python -m src.pipeline --as-of-date 2026-11-16
-python -m src.pipeline --as-of-date 2026-11-16
+.\.venv\Scripts\python.exe -m src.pipeline --as-of-date 2026-11-16
+.\.venv\Scripts\python.exe -m src.pipeline --as-of-date 2026-11-16
 
-# 4. Run the one-command end-to-end verifier (isolated dual-run + integrity + SQL checks)
-python -m src.verify --as-of-date 2026-11-16
-```
+# 4. Run the one-command verifier (isolated dual-run + integrity + SQL checks)
+.\.venv\Scripts\python.exe -m src.verify --as-of-date 2026-11-16
 
-To execute the standalone Part C SQL queries against the generated warehouse:
-
-```powershell
-sqlite3 output/warehouse.db < sql/analytics.sql
+# 5. (Optional, requires standalone sqlite3 CLI) Execute Part C SQL directly
+sqlite3 -readonly output/warehouse.db ".read sql/analytics.sql"
 ```
 
 ---
@@ -54,11 +61,25 @@ flowchart LR
     Extract --> Clean["src/clean.py & src/dedupe.py<br/>Normalize, dedupe, remap FKs, quarantine"]
     Clean --> Score["src/scoring.py<br/>Recency-weighted score + breakdown"]
     Score --> Route["src/routing.py<br/>12-stage precedence + actions & due dates"]
-    Route --> Publish["src/load.py<br/>Writer lock + staging + manifest + SQLite tx"]
+    Route --> Publish["src/load.py<br/>OS lock + staging + manifest + SQLite commit"]
     Publish --> DB["output/warehouse.db<br/>Current tables + immutable snapshots"]
     Publish --> Queues["output/queues/*.csv<br/>9 team queues + suppressed.csv"]
     Publish --> Rejects["output/rejects.csv<br/>33 quarantined rows with reasons"]
 ```
+
+---
+
+## Data & Output Reference
+
+- **Expected raw input headers** (validated in `src/extract.py`; reordered columns, UTF-8 BOM, and extra named columns are allowed):
+  - `leads.csv`: `lead_id, first_name, last_name, email, phone, company, company_size, industry, country, source, lead_status, created_date, owner`
+  - `activities.csv`: `activity_id, lead_id, activity_type, activity_date`
+  - `opportunities.csv`: `opp_id, lead_id, stage, amount, close_date`
+  - `orders.csv`: `order_id, lead_id, order_date, amount, contract_end_date`
+  - `tickets.csv`: `ticket_id, lead_id, opened_date, status, severity`
+- **Queue CSV fields (`output/queues/*.csv`):** Cleaned lead profile plus `lifecycle_stage`, `assigned_team`, `priority`, `lead_score`, `score_breakdown` (compact per-activity-type points reconciling to `lead_score`, or `none`), `is_customer`, `lifetime_value`, `latest_order_date`, `latest_contract_end_date`, `days_to_expiry`, `in_renewal_window`, `routing_reason`, `recommended_action`, `action_due_date` (ISO `YYYY-MM-DD`, blank for `suppressed.csv`), `as_of_date`, and `rule_version`.
+- **Rejects CSV (`output/rejects.csv`):** `source_table, record_id, original_lead_id, reject_reason, raw_payload` (JSON). Sample rejection reasons: `missing_email`, `invalid_email_format`, `duplicate_activity_id`, `future_activity_date`, `orphan_or_rejected_lead_id`.
+- **SQL analytics (`sql/analytics.sql`):** Questions 1–5 are the required Part C reports and default to the active published date in `lead_routing`. Stretch Query 6 compares two published dates in `fact_lead_lifecycle_snapshots` (returns rows only after two dates have been published).
 
 ---
 
@@ -68,10 +89,10 @@ flowchart LR
 |---|---|
 | `config/rules.yaml` | Externalized scoring weights, thresholds, proposed SLA offsets, `rule_version`, and `effective_date` |
 | `data/raw/` | Unmodified synthetic CRM CSV extracts |
-| `docs/lifecycle_design.md` | **Part A:** 12 lifecycle stages, precedence rules, team ownership, and business assumptions |
-| `docs/decisions.md` | **Part D:** Data quality reconciliation, publication boundary, recovery, replay semantics, and ops |
-| `sql/schema.sql` | SQLite warehouse DDL (dimensions, facts, immutable daily snapshots, rejects, run log) |
-| `sql/analytics.sql` | **Part C:** All 5 analytics SQL queries with verified results + Service-held renewal breakdown |
+| [`docs/lifecycle_design.md`](docs/lifecycle_design.md) | **Part A:** 12 lifecycle stages, precedence rules, team ownership, and business assumptions |
+| [`docs/decisions.md`](docs/decisions.md) | **Part D:** Data quality reconciliation, OS lock, commit-safe recovery, troubleshooting, and ops |
+| [`sql/schema.sql`](sql/schema.sql) | SQLite warehouse DDL (dimensions, facts, immutable daily snapshots, rejects, run log) |
+| [`sql/analytics.sql`](sql/analytics.sql) | **Part C:** All 5 analytics SQL queries with verified results + Service-held renewal breakdown |
 | `src/` | Modular ETL code (`config`, `extract`, `clean`, `dedupe`, `scoring`, `routing`, `load`, `pipeline`, `verify`) |
-| `tests/` | 59 `pytest` unit, header-validation, effective-date, replay, failure-injection, and e2e tests |
-| `output/` | Generated SQLite warehouse, 10 team queue CSVs (with actions, due dates & score breakdowns), and `rejects.csv` |
+| `tests/` | 63 `pytest` unit, header, effective-date, replay, process-kill, commit-boundary, and SQL tests |
+| `output/` | Generated SQLite warehouse, 10 team queue CSVs, and `rejects.csv` |
