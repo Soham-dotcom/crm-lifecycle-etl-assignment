@@ -14,6 +14,8 @@ output/.etl.lock
 output/.publish_manifest.json
 output/.staging_*
 output/.backup_*
+output/.failed_runs/
+.failed_runs/
 *.db-wal
 *.db-shm
 *.db-journal

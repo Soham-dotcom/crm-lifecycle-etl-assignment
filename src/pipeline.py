@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import logging
+import os
 import sys
 from collections import Counter
 from datetime import date
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 from src.config import load_rules, validate_rule_effective_date
 from src.dedupe import (
+    RejectRecord,
     TableStats,
     clean_and_dedupe_leads,
     clean_and_remap_activities,
@@ -19,8 +22,8 @@ from src.dedupe import (
     clean_and_remap_orders,
     clean_and_remap_tickets,
 )
-from src.extract import extract_all
-from src.load import publish_run
+from src.extract import EmptyLeadsBatchError, extract_all
+from src.load import REJECT_COLUMNS, publish_run
 from src.routing import route_leads
 from src.scoring import compute_lead_score_details
 
@@ -37,6 +40,33 @@ def _assert_reconciled(table_name: str, stats: TableStats) -> None:
             f"input={stats.input_count} != accepted({stats.accepted_count}) + "
             f"merged({stats.merged_count}) + rejected({stats.rejected_count})"
         )
+
+
+def _write_failed_leads_report(output_dir: Path, as_of_iso: str, lead_rejects: List[RejectRecord]) -> Path:
+    """Persist rejected lead rows in an isolated diagnostic file outside live queues/exports."""
+    failed_dir = output_dir.resolve() / ".failed_runs"
+    failed_dir.mkdir(parents=True, exist_ok=True)
+    report_path = failed_dir / f"failed_leads_{as_of_iso}.csv"
+    tmp_path = report_path.with_suffix(".csv.tmp")
+    sorted_rejects = sorted(
+        lead_rejects,
+        key=lambda r: (r.source_table, r.record_id, r.original_lead_id, r.reject_reason),
+    )
+    with tmp_path.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=REJECT_COLUMNS)
+        writer.writeheader()
+        for rec in sorted_rejects:
+            writer.writerow(
+                {
+                    "source_table": rec.source_table,
+                    "record_id": rec.record_id,
+                    "original_lead_id": rec.original_lead_id,
+                    "reject_reason": rec.reject_reason,
+                    "raw_payload": rec.raw_payload,
+                }
+            )
+    os.replace(tmp_path, report_path)
+    return report_path
 
 
 def run_pipeline(
@@ -61,6 +91,21 @@ def run_pipeline(
 
     # 3. Clean, deduplicate leads, remap child foreign keys, and quarantine rejects
     leads, id_map, merge_records, lead_rejects, lead_stats = clean_and_dedupe_leads(raw["leads"], as_of_date)
+    if len(leads) == 0:
+        reason_counts = Counter(r.reject_reason for r in lead_rejects)
+        reason_summary = ", ".join(f"{reason}={cnt}" for reason, cnt in sorted(reason_counts.items())) or "none"
+        report_note = ""
+        try:
+            report_path = _write_failed_leads_report(output_dir, as_of_date.isoformat(), lead_rejects)
+            report_note = f" Diagnostic rejects saved to {report_path}."
+        except OSError as exc:
+            logger.warning("Could not write isolated failed-run report: %s", exc)
+        raise EmptyLeadsBatchError(
+            f"Zero surviving leads for as_of_date={as_of_date.isoformat()} "
+            f"(input={lead_stats.input_count}, rejected={lead_stats.rejected_count}, "
+            f"reasons: {reason_summary}). Refusing to empty live queues.{report_note}"
+        )
+
     valid_lead_ids = {r["lead_id"] for r in leads}
 
     activities, act_rejects, act_stats = clean_and_remap_activities(

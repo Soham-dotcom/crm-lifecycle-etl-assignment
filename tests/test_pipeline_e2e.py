@@ -21,7 +21,7 @@ from src.dedupe import (
     clean_and_remap_orders,
     clean_and_remap_tickets,
 )
-from src.extract import extract_all
+from src.extract import EmptyLeadsBatchError, RAW_FILES, extract_all
 from src.load import (
     ConcurrentWriterError,
     HistoricalReplayError,
@@ -512,3 +512,89 @@ def test_verify_cli_module_passes_on_supplied_dataset():
     assert report["q3_renewal"]["service_pct"] == 29.55
     assert report["q4_sources"][0]["source"] == "Paid Search"
     assert len(report["q5_high_sev_tickets"]) == 7
+
+
+def test_all_invalid_leads_batch_rejected_without_emptying_queues(tmp_path, caplog):
+    import shutil
+
+    # Prepare a bad raw extract copy with all 259 emails blanked out
+    bad_raw = tmp_path / "bad_raw"
+    bad_raw.mkdir()
+    for fname in RAW_FILES.values():
+        shutil.copy2(PROJECT_ROOT / "data" / "raw" / fname, bad_raw / fname)
+
+    with (PROJECT_ROOT / "data" / "raw" / "leads.csv").open("r", encoding="utf-8-sig", newline="") as fh:
+        reader = csv.DictReader(fh)
+        fieldnames = list(reader.fieldnames)
+        blanked_rows = [{**row, "email": ""} for row in reader]
+
+    with (bad_raw / "leads.csv").open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(blanked_rows)
+
+    # 1. Existing destination: publish Nov 16, then fail Nov 17 all-invalid batch
+    out_dir = tmp_path / "output"
+    db_path = out_dir / "warehouse.db"
+    run_pipeline(as_of_date=AS_OF, output_dir=out_dir, db_path=db_path)
+
+    csvs_before = _read_all_csv_bytes(out_dir)
+    conn = sqlite3.connect(db_path)
+    routing_before = conn.execute("SELECT * FROM lead_routing ORDER BY lead_id").fetchall()
+    snaps_before = conn.execute("SELECT * FROM fact_lead_lifecycle_snapshots ORDER BY as_of_date, lead_id").fetchall()
+    runs_before = conn.execute("SELECT run_id, as_of_date, status FROM etl_runs ORDER BY run_id").fetchall()
+    conn.close()
+
+    caplog.clear()
+    with pytest.raises(EmptyLeadsBatchError) as exc_info:
+        run_pipeline(as_of_date=NEXT_DAY, raw_dir=bad_raw, output_dir=out_dir, db_path=db_path)
+
+    msg = str(exc_info.value)
+    assert "2026-11-17" in msg
+    assert "259" in msg
+    assert "missing_email=259" in msg
+    # Raw payloads must stay out of error messages and console logs
+    assert "Zen Studio 41" not in msg
+    assert "Zen Studio 41" not in caplog.text
+
+    # Isolated failed-run report preserved for operator traceability
+    failed_reports = list((out_dir / ".failed_runs").glob("failed_leads_2026-11-17*.csv"))
+    assert len(failed_reports) == 1
+    with failed_reports[0].open("r", encoding="utf-8", newline="") as fh:
+        assert len(list(csv.DictReader(fh))) == 259
+
+    # Previous live tables, snapshots, runs, and all 11 CSVs are completely untouched
+    assert _read_all_csv_bytes(out_dir) == csvs_before
+    conn = sqlite3.connect(db_path)
+    assert conn.execute("SELECT * FROM lead_routing ORDER BY lead_id").fetchall() == routing_before
+    assert conn.execute("SELECT * FROM fact_lead_lifecycle_snapshots ORDER BY as_of_date, lead_id").fetchall() == snaps_before
+    assert conn.execute("SELECT run_id, as_of_date, status FROM etl_runs ORDER BY run_id").fetchall() == runs_before
+    conn.close()
+
+    # 2. Fresh destination: no live warehouse, queues, or rejects.csv published
+    fresh_out = tmp_path / "fresh_output"
+    fresh_db = fresh_out / "warehouse.db"
+    with pytest.raises(EmptyLeadsBatchError):
+        run_pipeline(as_of_date=AS_OF, raw_dir=bad_raw, output_dir=fresh_out, db_path=fresh_db)
+    assert not fresh_db.exists()
+    assert not (fresh_out / "rejects.csv").exists()
+    assert list((fresh_out / "queues").glob("*.csv")) == []
+
+    # 3. Single valid survivor succeeds
+    one_good_raw = tmp_path / "one_good_raw"
+    shutil.copytree(bad_raw, one_good_raw)
+    one_good_rows = list(blanked_rows)
+    one_good_rows[0] = {**one_good_rows[0], "email": "survivor@zen-studio-41.example.com"}
+    with (one_good_raw / "leads.csv").open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(one_good_rows)
+
+    one_out = tmp_path / "one_out"
+    res_one = run_pipeline(as_of_date=AS_OF, raw_dir=one_good_raw, output_dir=one_out, db_path=one_out / "warehouse.db")
+    assert res_one["routed_leads"] == 1
+
+    # 4. Corrected retry on original destination succeeds cleanly
+    res_fixed = run_pipeline(as_of_date=NEXT_DAY, output_dir=out_dir, db_path=db_path)
+    assert res_fixed["snapshot_status"] == "published"
+    assert res_fixed["routed_leads"] == 240
