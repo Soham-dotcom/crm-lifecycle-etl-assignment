@@ -201,7 +201,7 @@ def verify_pipeline(
                 )
                 SELECT COUNT(*) AS customers,
                        ROUND(COALESCE(SUM(lifetime_value), 0.0), 2) AS total_ltv,
-                       SUM(CASE WHEN assigned_team = 'Service' THEN 1 ELSE 0 END) AS service_customers,
+                       COUNT(CASE WHEN assigned_team = 'Service' THEN 1 END) AS service_customers,
                        ROUND(COALESCE(SUM(CASE WHEN assigned_team = 'Service' THEN lifetime_value ELSE 0.0 END), 0.0), 2) AS service_ltv,
                        ROUND(
                            100.0 * COALESCE(SUM(CASE WHEN assigned_team = 'Service' THEN lifetime_value ELSE 0.0 END), 0.0)
@@ -282,9 +282,10 @@ def _print_report(report: Dict[str, Any]) -> None:
         f"= {report['actionable_leads'] + report['suppressed_leads']} total | rejects={report['total_rejects']}"
     )
     q3 = report["q3_renewal"]
+    pct_str = "N/A" if q3["service_pct"] is None else f"{q3['service_pct']}%"
     print(
         f"Renewal Window: {q3['customers']} customers, ${q3['total_ltv']:,.2f} LTV "
-        f"(Service-held: {q3['service_customers']} customers, ${q3['service_ltv']:,.2f}, {q3['service_pct']}%)"
+        f"(Service-held: {q3['service_customers']} customers, ${q3['service_ltv']:,.2f}, {pct_str})"
     )
     top_src = report["q4_sources"][0]
     print(

@@ -108,7 +108,7 @@ summary AS (
     SELECT
         COUNT(*) AS customers_in_renewal_window,
         COALESCE(SUM(lifetime_value), 0.0) AS total_renewal_window_ltv,
-        SUM(CASE WHEN assigned_team = 'Service' THEN 1 ELSE 0 END) AS service_held_customers,
+        COUNT(CASE WHEN assigned_team = 'Service' THEN 1 END) AS service_held_customers,
         COALESCE(SUM(CASE WHEN assigned_team = 'Service' THEN lifetime_value ELSE 0.0 END), 0.0) AS service_held_ltv
     FROM renewal_base
 )
